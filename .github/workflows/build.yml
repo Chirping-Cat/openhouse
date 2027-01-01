@@ -399,3 +399,51 @@ jobs:
             echo "::group::${tests[$i]}: $st"; cat "$logs/$i.log"; echo "::endgroup::"
           done
           exit $failed
+
+  # Only the fork's master and version tags can attest. Never check out or run project
+  # code in this job. Attest the packaged files, not the outer Actions download ZIP.
+  attest:
+    needs: [windows-package, linux-package]
+    if: >-
+      github.repository == 'Chirping-Cat/openhouse' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - artifact: openhouse-windows-x64
+            file: openhouse-windows-x64.zip
+          - artifact: openhouse-linux-x64
+            file: openhouse-linux-x64.tar.gz
+    steps:
+      - name: Download the final package from this run
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ matrix.artifact }}
+      - name: Attest build provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: ${{ matrix.file }}
+      - name: Verify published provenance against the build commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PACKAGE: ${{ matrix.file }}
+        run: |
+          # Allow time for the new attestation to appear in GitHub's API.
+          for delay in 0 5 15; do
+            sleep "$delay"
+            if gh attestation verify "$PACKAGE" --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/build.yml" \
+              --source-digest "$GITHUB_SHA" --source-ref "$GITHUB_REF" \
+              --deny-self-hosted-runners; then
+              exit 0
+            fi
+          done
+          exit 1
