@@ -13,6 +13,9 @@ on:
   pull_request:
   workflow_dispatch:
   workflow_call:
+    secrets:
+      OPENHOUSE_SIGNING_KEY:
+        required: false
     inputs:
       release:
         type: boolean
@@ -63,19 +66,21 @@ jobs:
             target: x86_64-pc-windows-msvc
             file: lighthouse.dll
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
     defaults:
       run:
         shell: bash
     steps:
       - name: Cached build
         id: cache
-        uses: actions/cache@v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: out
           key: lighthouse-ble-${{ matrix.target }}-${{ env.LIGHTHOUSE_COMMIT }}
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: steps.cache.outputs.cache-hit != 'true'
         with:
+          persist-credentials: false
           repository: ShayBox/Lighthouse
           ref: ${{ env.LIGHTHOUSE_COMMIT }}
           path: src
@@ -91,7 +96,7 @@ jobs:
           cp src/include/lighthouse.h out/
       - name: Same C header as the release (drop-in)
         run: (cd out && echo "$LIGHTHOUSE_HEADER_SHA256  lighthouse.h" | sha256sum -c -)
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: lighthouse-ble-${{ matrix.os }}
           path: out/${{ matrix.file }}
@@ -100,11 +105,13 @@ jobs:
   linux:
     needs: lighthouse-ble
     runs-on: ubuntu-24.04
+    timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           submodules: true   # third_party/openvr: OpenVR's headers
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: lighthouse-ble-linux
           path: ${{ runner.temp }}/lighthouse-ble
@@ -134,7 +141,7 @@ jobs:
       # save nothing; GitHub evicts old entries past its 10 GB limit.
       - name: vcpkg cache (restore)
         id: vcpkg-restore
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .vcpkg-cache
           key: vcpkg-linux-${{ hashFiles('vcpkg.json', 'cmake/triplets/*') }}-${{ github.run_id }}
@@ -145,7 +152,7 @@ jobs:
       # As the vcpkg cache: each run saves its own, the next restores the newest.
       - name: ccache
         if: ${{ !inputs.release }}
-        uses: actions/cache@v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .ccache
           key: ccache-linux-${{ github.run_id }}-${{ github.run_attempt }}
@@ -166,13 +173,13 @@ jobs:
           cmp -s "$RUNNER_TEMP/vcpkg-before.txt" "$RUNNER_TEMP/vcpkg-after.txt" || echo "changed=true" >> "$GITHUB_OUTPUT"
       - name: vcpkg cache (save)
         if: always() && steps.vcpkg-new.outputs.changed == 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .vcpkg-cache
           key: vcpkg-linux-${{ hashFiles('vcpkg.json', 'cmake/triplets/*') }}-${{ github.run_id }}
       - name: Tests
         run: ctest --test-dir build-release --output-on-failure
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: openhouse-linux-x64-nofw
           path: dist/openhouse-linux-x64.tar.gz
@@ -182,11 +189,13 @@ jobs:
   windows:
     needs: lighthouse-ble
     runs-on: ubuntu-24.04
+    timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           submodules: true   # third_party/openvr: OpenVR's headers
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: lighthouse-ble-windows
           path: ${{ runner.temp }}/lighthouse-ble
@@ -220,7 +229,7 @@ jobs:
       # save nothing; GitHub evicts old entries past its 10 GB limit.
       - name: vcpkg cache (restore)
         id: vcpkg-restore
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .vcpkg-cache
           key: vcpkg-mingw-${{ hashFiles('vcpkg.json', 'cmake/triplets/*') }}-${{ github.run_id }}
@@ -231,7 +240,7 @@ jobs:
       # As the vcpkg cache: each run saves its own, the next restores the newest.
       - name: ccache
         if: ${{ !inputs.release }}
-        uses: actions/cache@v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .ccache
           key: ccache-windows-${{ github.run_id }}-${{ github.run_attempt }}
@@ -252,18 +261,18 @@ jobs:
           cmp -s "$RUNNER_TEMP/vcpkg-before.txt" "$RUNNER_TEMP/vcpkg-after.txt" || echo "changed=true" >> "$GITHUB_OUTPUT"
       - name: vcpkg cache (save)
         if: always() && steps.vcpkg-new.outputs.changed == 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .vcpkg-cache
           key: vcpkg-mingw-${{ hashFiles('vcpkg.json', 'cmake/triplets/*') }}-${{ github.run_id }}
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: openhouse-windows-x64-nofw
           path: dist/openhouse-windows-x64.zip
           if-no-files-found: error
           retention-days: 1
       # Unstripped binaries for reading crash records (common/crash_log.hpp); not part of a release.
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: openhouse-windows-x64-symbols
           path: dist/openhouse-windows-x64-symbols.zip
@@ -273,18 +282,21 @@ jobs:
   linux-package:
     needs: [linux, firmware]
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: openhouse-linux-x64-nofw
           path: dist
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: firmwares
           path: ${{ runner.temp }}/firmwares
       - run: python3 scripts/add-firmwares.py dist/openhouse-linux-x64.tar.gz "$RUNNER_TEMP/firmwares"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: openhouse-linux-x64
           path: dist/openhouse-linux-x64.tar.gz
@@ -293,15 +305,18 @@ jobs:
   windows-package:
     needs: [windows, firmware]
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     outputs:
       unsigned-artifact-id: ${{ steps.upload-unsigned.outputs.artifact-id }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: openhouse-windows-x64-nofw
           path: dist
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: firmwares
           path: ${{ runner.temp }}/firmwares
@@ -310,7 +325,7 @@ jobs:
       # GitHub stores it as a ZIP holding openhouse-windows-x64.zip).
       - name: Upload the package
         id: upload-unsigned
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: openhouse-windows-x64
           path: dist/openhouse-windows-x64.zip
@@ -319,8 +334,11 @@ jobs:
 
   firmware:
     runs-on: ubuntu-24.04
+    timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Install build tools
         run: |
           sudo apt-get update
@@ -345,7 +363,7 @@ jobs:
           OPENHOUSE_SIGNING_KEY: ${{ inputs.release && secrets.OPENHOUSE_SIGNING_KEY || '' }}
           OPENHOUSE_REQUIRE_SIGNING: ${{ inputs.release && '1' || '' }}
         run: python3 scripts/stage-firmwares.py "$RUNNER_TEMP/stage"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: firmwares
           path: ${{ runner.temp }}/stage/firmwares
@@ -403,6 +421,22 @@ jobs:
             echo "::group::${tests[$i]}: $st"; cat "$logs/$i.log"; echo "::endgroup::"
           done
           exit $failed
+
+  # Require this check on master. A skipped package must not mask a failed prerequisite.
+  build-checks:
+    name: OpenHouse build checks
+    needs: [lighthouse-ble, linux, windows, firmware, linux-package, windows-package]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Require every build and package job to succeed
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          jq -r 'to_entries[] | "\(.key)  \(.value.result)"' <<< "$RESULTS"
+          jq -e 'length > 0 and all(.[]; .result == "success")' <<< "$RESULTS"
 
   # Only the fork's master and version tags can attest. Never check out or run project
   # code in this job. Attest the packaged files, not the outer Actions download ZIP.
