@@ -490,9 +490,8 @@ void UsbTransport::TakeOpens(bool startup) {
       if (startup) {
         capture_.WriteEndpoint(o.info);
         decoder_.AddEndpoint(o.info);
-        if (o.wantVersion) RequestVersion(o);
         if (o.info.kind == EndpointKind::Imu && o.receiver.empty()) doormanCarriers_.AddWired(o.info.serial);
-        open_.push_back(std::move(o));
+        open_.push_back(std::make_shared<Active>(std::move(o)));
       } else {
         std::lock_guard lock(pendingMutex_);
         pending_.push_back(std::move(o));
@@ -550,9 +549,67 @@ bool UsbTransport::Start() {
     return false;
   }
   if (open_.empty() && idle_.empty()) Log(LogLevel::Info, "no Lighthouse receivers yet; waiting for one to be plugged in\n");
-  thread_ = std::thread(&UsbTransport::Run, this);
+  StartReader();
   probe_ = std::thread(&UsbTransport::ProbeMain, this);
   return true;
+}
+
+void UsbTransport::StartReader() {
+  controlThread_ = std::thread(&UsbTransport::ControlMain, this);
+  for (const auto& endpoint : open_)
+    if (endpoint->wantVersion) RequestVersion(endpoint);
+  thread_ = std::thread(&UsbTransport::Run, this);
+}
+
+bool UsbTransport::QueueControl(ControlJob job) {
+  if (!controlThread_.joinable()) {   // single-pass tests, like DecodeQueue without Start()
+    RunControl(job);
+    return true;
+  }
+  {
+    std::lock_guard lock(controlMutex_);
+    // Preserve Haptic/PowerOff coalescing across reader passes while a write is blocked.
+    if (auto* next = std::get_if<HapticCommand>(&job.work); next && next->opticalMode < 0) {
+      for (auto it = controls_.begin(); it != controls_.end();) {
+        const auto* old = std::get_if<HapticCommand>(&it->work);
+        if (!old || old->serial != next->serial) { ++it; continue; }
+        if (old->powerOff && !next->powerOff) return true;
+        if (next->powerOff || old->opticalMode < 0) it = controls_.erase(it);
+        else ++it;
+      }
+    }
+    if (stop_ || controls_.size() >= kMaxCommands) return false;
+    controls_.push_back(std::move(job));
+  }
+  controlCv_.notify_one();
+  return true;
+}
+
+void UsbTransport::ControlMain() {
+  for (;;) {
+    ControlJob job;
+    {
+      std::unique_lock lock(controlMutex_);
+      controlCv_.wait(lock, [this] { return stop_ || !controls_.empty(); });
+      if (stop_) return;
+      job = std::move(controls_.front());
+      controls_.pop_front();
+    }
+    std::unique_lock<std::mutex> io;
+    if (job.endpoint) io = std::unique_lock(job.endpoint->io);
+    if (stop_) return;
+    RunControl(job);
+  }
+}
+
+void UsbTransport::RunControl(const ControlJob& job) {
+  // An unplug or successful pairing retires this particular open, even if the
+  // same path or serial is already back on a new handle.
+  if (const auto* command = std::get_if<HapticCommand>(&job.work)) {
+    SendCommand(*command, job.endpoint);
+  } else if (!job.endpoint->disconnected && !job.endpoint->paired) {
+    std::get<ReceiverWork>(job.work)(*job.endpoint);
+  }
 }
 
 namespace {
@@ -639,16 +696,23 @@ void UsbTransport::OpenTask::CompleteSetup(Open& o, bool supportsVersioning) {
   o.wantVersion = supportsVersioning && (o.info.pid == 0x2101 || o.info.pid == 0x2102);
 }
 
-void UsbTransport::RequestVersion(Open& o) {
-  wirelessProtocol_ = 1;
+void UsbTransport::RequestVersion(const Endpoint& endpoint) {
+  auto& o = *endpoint;
+  if (o.versionWrite == VersionWrite::Queued) return;
   if (!o.versionRequestTime)
-    Log(LogLevel::Debug, "%s: protocol versioning supported, requesting %d\n", o.info.serial.c_str(), wirelessProtocol_);
-  decoder_.RequestVersion(o.info.ep);
-  o.versionRequestTime = HostNow();  // retry even if the first HID write fails
-  RequestProtocolVersion(o.dev, wirelessProtocol_);
+    Log(LogLevel::Debug, "%s: protocol versioning supported, requesting 1\n", o.info.serial.c_str());
+  o.versionRequestTime = HostNow();  // retry even if the queue is full or the HID write fails
+  o.versionWrite = VersionWrite::Queued;
+  if (!QueueControl({endpoint, [this](Active& ep) {
+    ep.versionWrite = VersionWrite::Idle;
+    decoder_.RequestVersion(ep.info.ep);
+    ep.versionRequestTime = HostNow();
+    RequestProtocolVersion(ep.dev, 1);
+  }})) o.versionWrite = VersionWrite::Deferred;
 }
 
-void UsbTransport::WakeDarkDevice(Open& o, double now) {
+void UsbTransport::WakeDarkDevice(const Endpoint& endpoint, double now) {
+  auto& o = *endpoint;
   constexpr double kFirst = 3.0, kMax = 60.0;  // s without light
   if (!o.wantVersion || o.info.kind != EndpointKind::Wireless) return;
   const auto w = decoder_.State(o.info.ep);
@@ -676,10 +740,11 @@ void UsbTransport::WakeDarkDevice(Open& o, double now) {
   o.lastWake = now;
   ++o.wakes;
   if (!cycle) {
-    RequestVersion(o);
+    RequestVersion(endpoint);
     return;
   }
   std::lock_guard lock(hapticMutex_);
+  if (haptics_.size() + 2 > kMaxCommands) return;
   haptics_.push_back({o.info.serial, OpticalSubProtocolReport(1 - mode), now + 1.0, false, 1 - mode});
   haptics_.push_back({o.info.serial, OpticalSubProtocolReport(mode), now + 1.0, false, mode});
 }
@@ -950,6 +1015,7 @@ bool UsbTransport::SetPairing(const std::string& receiver, int milliseconds) {
   // A newer command replaces a pending one: only the last on or off counts, and a backlog
   // would reach the receiver late (an "on" after a stop, or an old "off" in a new pairing).
   std::erase_if(pairing_, [&](const PairCommand& c) { return c.receiver == receiver; });
+  if (stop_ || pairing_.size() >= kMaxCommands) return false;
   pairing_.push_back({receiver, std::clamp(milliseconds, 0, 0xffff)});
   return true;
 }
@@ -1003,6 +1069,7 @@ std::optional<RadioMode> UsbTransport::RunRadioCommand(const std::string& receiv
   auto result = command->result.get_future();
   {
     std::lock_guard lock(hapticMutex_);
+    if (stop_ || radioCommands_.size() >= kMaxCommands) return std::nullopt;
     radioCommands_.push_back(command);
   }
   if (result.wait_for(std::chrono::seconds(2)) == std::future_status::ready) return result.get();
@@ -1116,10 +1183,23 @@ void UsbTransport::ProbeMain() {
 }
 
 void UsbTransport::Stop() {
-  stop_ = true;
+  {
+    std::lock_guard lock(controlMutex_);
+    stop_ = true;
+  }
+  controlCv_.notify_one();
   if (openSession_) openSession_->stop.request_stop();
   if (probe_.joinable()) probe_.join();
   if (thread_.joinable()) thread_.join();
+  if (controlThread_.joinable()) controlThread_.join();
+  controls_.clear();
+  {
+    std::lock_guard lock(hapticMutex_);
+    haptics_.clear();
+    pairing_.clear();
+    for (const auto& command : radioCommands_) command->result.set_value(std::nullopt);
+    radioCommands_.clear();
+  }
   decoder_.Stop();   // what the reader queued is decoded; from here sink calls run inline
   // No more scans or adoptions. A worker in a blocking OS call retains only its own
   // task and the old session. It closes its handle when the call eventually returns.
@@ -1148,7 +1228,7 @@ void UsbTransport::Stop() {
     receivers_.clear();
   }
   std::set<DeviceId> detached;
-  for (auto& o : open_) { hid_close(o.dev); if (!o.disconnected) detached.insert(o.info.serial); }
+  for (auto& o : open_) { hid_close(o->dev); if (!o->disconnected) detached.insert(o->info.serial); }
   open_.clear();
   {
     std::lock_guard lock(pathsMutex_);
@@ -1215,7 +1295,7 @@ UsbTransport::Health UsbTransport::WorstMinute() const {
 
 std::vector<EndpointInfo> UsbTransport::Endpoints() const {
   std::vector<EndpointInfo> v;
-  for (auto& o : open_) v.push_back(o.info);
+  for (auto& o : open_) v.push_back(o->info);
   for (const auto& dongle : DoormanDongles())
     for (auto& e : dongle->Endpoints()) v.push_back(e);
   return v;
@@ -1229,18 +1309,108 @@ void UsbTransport::Haptic(const DeviceId& serial, double frequency, double ampli
     // Only pending pulses: a queued light-mode command must still go out.
     if (it->serial == serial && it->opticalMode < 0) it = haptics_.erase(it); else ++it;
   }
-  if (haptics_.size() < 64) haptics_.push_back({serial, HapticReport(frequency, amplitude, duration), HostNow() + 0.1});
+  if (haptics_.size() < kMaxCommands) haptics_.push_back({serial, HapticReport(frequency, amplitude, duration), HostNow() + 0.1});
 }
 
 void UsbTransport::PowerOff(const DeviceId& serial) {
   std::lock_guard lock(hapticMutex_);
   std::erase_if(haptics_, [&](const auto& command) { return command.serial == serial; });
-  if (haptics_.size() < 64) haptics_.push_back({serial, PowerOffReport(), HostNow() + 1.0, true});
+  if (haptics_.size() < kMaxCommands) haptics_.push_back({serial, PowerOffReport(), HostNow() + 1.0, true});
 }
 
 void UsbTransport::SetOpticalSubProtocol(const DeviceId& serial, int sub) {
   std::lock_guard lock(hapticMutex_);
-  if (haptics_.size() < 64) haptics_.push_back({serial, OpticalSubProtocolReport(sub), HostNow() + 1.0, false, sub});
+  if (haptics_.size() < kMaxCommands) haptics_.push_back({serial, OpticalSubProtocolReport(sub), HostNow() + 1.0, false, sub});
+}
+
+void UsbTransport::CommandResult(const DeviceCommandResult& result) {
+  if (opts_.onCommandResult) decoder_.Call([cb = opts_.onCommandResult, result](IInputSink*) { cb(result); });
+  else if (std::strcmp(result.status, "written") != 0)
+    Log(LogLevel::Debug, "%s: %s %s (%d bytes)\n", result.serial.c_str(),
+        result.powerOff ? "power-off" : result.opticalMode >= 0 ? "light mode" : "haptic", result.status, result.bytes);
+}
+
+void UsbTransport::Dispatch(const HapticCommand& command) {
+  if (HostNow() > command.deadline) {
+    CommandResult(command.Result("expired"));
+    return;
+  }
+
+  // Only the reader consults the live routing state. Bind the job to this particular open.
+  Endpoint target, confirmedReceiver;
+  int wirelessMatches = 0;
+  for (const auto& o : open_) {
+    if (o->disconnected || o->info.serial != command.serial) continue;
+    // A cable carries mode and verbosity directly even if the device is still paired.
+    if (command.opticalMode >= 0 && o->info.kind == EndpointKind::Imu) {
+      target = o;
+      break;
+    }
+    if (o->info.kind != EndpointKind::Wireless) continue;
+    // A previous receiver can still be open after the device pairs to another.
+    ++wirelessMatches;
+    if (o->radioIdentityConfirmed && (!confirmedReceiver || o->lastData > confirmedReceiver->lastData))
+      confirmedReceiver = o;
+    target = wirelessMatches == 1 ? o : confirmedReceiver;
+  }
+
+  if (!QueueControl({target, command})) CommandResult(command.Result("queue-full"));
+}
+
+void UsbTransport::SendCommand(const HapticCommand& command, const Endpoint& endpoint) {
+  auto result = command.Result("not-connected");
+  // Earlier transfers can take longer than the entire lifetime of a pulse.
+  if (HostNow() > command.deadline) {
+    result.status = "expired";
+  } else if (endpoint) {
+    if (!endpoint->disconnected && !endpoint->paired) {
+      const auto send = [&](const auto& report) {
+        if (HostNow() > command.deadline) { result.status = "expired"; return false; }
+        result.bytes = hid_send_feature_report(endpoint->dev, report.data(), report.size());
+        const bool ok = result.bytes == int(report.size());
+        result.status = ok ? "written" : "write-failed";
+        return ok;
+      };
+      if (endpoint->info.kind == EndpointKind::Imu) {
+        if (send(WiredModeReport(command.opticalMode))) send(WiredVerbosityReport());
+      } else {
+        send(command.report);
+      }
+    }
+  } else {
+    // Only a command with no Valve endpoint can fall back to a Doorman Dongle.
+    for (const auto& oh : DoormanDongles()) {
+      if (HostNow() > command.deadline) { result.status = "expired"; break; }
+      if (command.opticalMode >= 0) {
+        if (!oh->Command(command.serial, WiredModeReport(command.opticalMode), &result.status, command.deadline, 2)) continue;
+        if (std::strcmp(result.status, "written") == 0 &&
+            !oh->Command(command.serial, WiredVerbosityReport(), &result.status, command.deadline, 2))
+          result.status = "not-connected";
+      } else if (!oh->Command(command.serial, command.report, &result.status, command.deadline)) {
+        continue;
+      }
+      if (std::strcmp(result.status, "written") == 0) result.bytes = command.opticalMode >= 0 ? 2 : int(command.report.size());
+      break;
+    }
+  }
+  CommandResult(result);
+}
+
+void UsbTransport::ServeReceiver(const Endpoint& endpoint) {
+  if (endpoint->receiver.empty() || endpoint->serving || endpoint->paired) return;
+  {
+    std::lock_guard lock(hapticMutex_);
+    if (std::none_of(pairing_.begin(), pairing_.end(), [&](const auto& p) { return p.receiver == endpoint->receiver; }) &&
+        std::none_of(radioCommands_.begin(), radioCommands_.end(), [&](const auto& c) { return c->receiver == endpoint->receiver; })) return;
+  }
+  // Leave the requests in their original queues until dispatch so pairing can be
+  // superseded and a radio query can time out while another device is blocked.
+  endpoint->serving = true;
+  if (!QueueControl({endpoint, [this](Active& ep) {
+    ep.serving = false;
+    ep.paired = TakePairing(ep);
+    if (!ep.paired) TakeRadioCommands(ep);
+  }})) endpoint->serving = false;
 }
 
 void UsbTransport::Run() {
@@ -1271,9 +1441,9 @@ void UsbTransport::Run() {
       for (auto& o : ready) {
         capture_.WriteEndpoint(o.info);
         decoder_.AddEndpoint(o.info);
-        if (o.wantVersion) RequestVersion(o);
         if (o.info.kind == EndpointKind::Imu && o.receiver.empty()) doormanCarriers_.AddWired(o.info.serial);
-        open_.push_back(o);
+        open_.push_back(std::make_shared<Active>(std::move(o)));
+        if (open_.back()->wantVersion) RequestVersion(open_.back());
       }
     }
     if (haveCaptureRequest_) {
@@ -1282,7 +1452,7 @@ void UsbTransport::Run() {
       if (captureRequest_) {
         capture_.Request(*captureRequest_);
         if (!captureRequest_->empty()) {
-          for (const auto& o : open_) capture_.WriteEndpoint(o.info);
+          for (const auto& o : open_) capture_.WriteEndpoint(o->info);
           // Doorman Dongle devices too: they wrote theirs when they attached, before this
           // file existed, and without them every report of theirs in it was unreadable (a
           // recording started mid-session had no Doorman devices at all).
@@ -1296,78 +1466,26 @@ void UsbTransport::Run() {
     if (capture_.TakeOpenFailure()) Log(LogLevel::Error, "cannot open the capture file\n");
     std::vector<HapticCommand> commands;
     { std::lock_guard lock(hapticMutex_); commands.swap(haptics_); }
-    for (const auto& command : commands) {
-      DeviceCommandResult result{command.serial, command.powerOff, "not-connected", 0, command.report, command.opticalMode};
-      Open* target = nullptr;
-      Open* confirmedReceiver = nullptr;
-      int wirelessMatches = 0;
-      if (passStart > command.deadline) result.status = "expired";
-      else for (auto& o : open_) {
-        if (o.disconnected || o.info.serial != command.serial) continue;
-        // A cable carries mode and verbosity directly even if the device is still paired.
-        if (command.opticalMode >= 0 && o.info.kind == EndpointKind::Imu) {
-          target = &o;
-          break;
-        }
-        if (o.info.kind != EndpointKind::Wireless) continue;
-        // A previous receiver can still be open after the device pairs to another.
-        ++wirelessMatches;
-        if (o.radioIdentityConfirmed && (!confirmedReceiver || o.lastData > confirmedReceiver->lastData))
-          confirmedReceiver = &o;
-        target = wirelessMatches == 1 ? &o : confirmedReceiver;
-      }
-      if (target) {
-        if (target->info.kind == EndpointKind::Imu) {
-          const auto mode = WiredModeReport(command.opticalMode), verbosity = WiredVerbosityReport();
-          result.bytes = hid_send_feature_report(target->dev, mode.data(), mode.size());
-          if (result.bytes == int(mode.size())) hid_send_feature_report(target->dev, verbosity.data(), verbosity.size());
-          result.status = result.bytes == int(mode.size()) ? "written" : "write-failed";
-        } else {
-          result.bytes = hid_send_feature_report(target->dev, command.report.data(), command.report.size());
-          result.status = result.bytes == int(command.report.size()) ? "written" : "write-failed";
-        }
-      }
-      // The Doorman Dongle carrying the device, if any (a device is set up on one dongle only).
-      if (std::string(result.status) == "not-connected" && passStart <= command.deadline) {
-        for (const auto& oh : DoormanDongles()) {
-          if (command.opticalMode >= 0) {
-            // Our radio link carries the main MCU's wired host protocol: switch as on a cable.
-            const auto mode = WiredModeReport(command.opticalMode), verbosity = WiredVerbosityReport();
-            if (oh->Command(command.serial, mode, &result.status, 2)) {
-              oh->Command(command.serial, verbosity, &result.status, 2);
-              result.bytes = 2;
-              break;
-            }
-          } else if (oh->Command(command.serial, command.report, &result.status)) {
-            result.bytes = int(command.report.size());
-            break;
-          }
-        }
-      }
-      if (opts_.onCommandResult) decoder_.Call([cb = opts_.onCommandResult, result](IInputSink*) { cb(result); });   // takes the session's lock
-      else if (std::string(result.status) != "written")
-        Log(LogLevel::Debug, "%s: %s %s (%d bytes)\n", command.serial.c_str(), command.powerOff ? "power-off" : command.opticalMode >= 0 ? "light mode" : "haptic", result.status, result.bytes);
-    }
-    for (auto& o : open_) {
-      // Pairing a receiver that has a device: the device is replaced, so the receiver
-      // is reopened (as one with no device) and the new one picked up when it connects.
-      if (!o.disconnected && TakePairing(o)) {
-        // Pairing takes the receiver from its device: report it gone now, as the endpoint
-        // is closed below in this pass and nothing would say so later.
+    for (const auto& command : commands) Dispatch(command);
+    for (const auto& endpoint : open_) {
+      auto& o = *endpoint;
+      std::unique_lock io(o.io, std::try_to_lock);
+      if (!io) continue;  // only this endpoint is busy with a feature report
+      ServeReceiver(endpoint);
+      if (o.paired) {
+        // Pairing takes the receiver from its device. Reopen it to pick up the new one.
         o.disconnected = true;
         decoder_.Call([serial = o.info.serial](IInputSink* sink) { sink->OnDeviceDetached(serial); });
+        continue;
       }
-      if (!o.disconnected) TakeRadioCommands(o);
-    }
-    for (auto& o : open_) {
-      if (o.disconnected) continue;
       // Re-request the wireless protocol if no transition packet arrived (0x3cca50 retry).
-      if (o.versionRequestTime != 0) {
+      if (o.versionRequestTime != 0 && o.versionWrite != VersionWrite::Queued) {
         const auto w = decoder_.State(o.info.ep);
-        if (w.wireless && w.protocolVersion != 2) o.versionRequestTime = 0;
-        else if (passStart - o.versionRequestTime > 0.5) RequestVersion(o);
+        // A full queue left the parser at its old version. That is not an answer.
+        if (o.versionWrite == VersionWrite::Idle && w.wireless && w.protocolVersion != 2) o.versionRequestTime = 0;
+        else if (passStart - o.versionRequestTime > 0.5) RequestVersion(endpoint);
       }
-      WakeDarkDevice(o, passStart);
+      WakeDarkDevice(endpoint, passStart);
       int count = 0;
       for (; count < 10; count++) {
         reps[count].n = hid_read(o.dev, reps[count].buf, sizeof reps[count].buf);
@@ -1438,7 +1556,7 @@ void UsbTransport::Run() {
               // device is first set up. Without this an Index controller switched off and on
               // was located for half a second, then had no optical samples for the rest of the
               // session, its buttons still working.
-              if (o.wantVersion) RequestVersion(o);
+              if (o.wantVersion) RequestVersion(endpoint);
             }
           }
           if (data && o.checkDevice && !o.checkPending && reps[i].t >= o.nextCheck) {
@@ -1462,7 +1580,7 @@ void UsbTransport::Run() {
         if (generation > o.generation) {
           o.generation = generation;
           Log(LogLevel::Info, "%s: radio epoch changed; resetting protocol and timestamp state\n", o.info.serial.c_str());
-          if (o.wantVersion) RequestVersion(o);
+          if (o.wantVersion) RequestVersion(endpoint);
           o.lightAt = o.imuAt = passStart;   // a new parser: its counts start over
           o.lightPackets = o.imuPackets = 0;
           o.wakes = 0;
@@ -1479,12 +1597,12 @@ void UsbTransport::Run() {
           o.disconnected = true;
           // Handed over (USB cable, another receiver or a Doorman Dongle): close this one but keep the device attached.
           for (const auto& other : open_)
-            if (!other.disconnected && other.info.serial == o.info.serial) liveElsewhere = true;
+            if (!other->disconnected && other->info.serial == o.info.serial) liveElsewhere = true;
           for (const auto& dongle : DoormanDongles())
             for (const auto& serial : dongle->Connected())
               if (serial == o.info.serial) liveElsewhere = true;
         } else if (passStart - o.lastKeepalive >= 1.0) {
-          KeepAlive(o);
+          QueueControl({endpoint, [this](Active& ep) { KeepAlive(ep); }});
           o.lastKeepalive = passStart;
         }
       }
@@ -1495,15 +1613,16 @@ void UsbTransport::Run() {
     // Unplugged: close it and forget its path, so the probe thread reopens it when it
     // comes back (as a new endpoint; the device keeps its id).
     for (auto it = open_.begin(); it != open_.end();) {
-      if (!it->disconnected) { ++it; continue; }
-      Log(LogLevel::Info, "%s: unplugged (%s)\n", it->info.serial.c_str(), it->path.c_str());
-      if (!it->receiver.empty()) DropReceiver(it->receiver);
-      hid_close(it->dev);
-      decoder_.RemoveEndpoint(it->info.ep);
-      if (it->info.kind == EndpointKind::Imu && it->receiver.empty()) doormanCarriers_.RemoveWired(it->info.serial);
+      const auto& o = **it;
+      if (!o.disconnected) { ++it; continue; }
+      Log(LogLevel::Info, "%s: unplugged (%s)\n", o.info.serial.c_str(), o.path.c_str());
+      if (!o.receiver.empty()) DropReceiver(o.receiver);
+      hid_close(o.dev);
+      decoder_.RemoveEndpoint(o.info.ep);
+      if (o.info.kind == EndpointKind::Imu && o.receiver.empty()) doormanCarriers_.RemoveWired(o.info.serial);
       {
         std::lock_guard lock(pathsMutex_);
-        paths_.erase(it->path);
+        paths_.erase(o.path);
       }
       it = open_.erase(it);
     }

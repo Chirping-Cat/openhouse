@@ -8,6 +8,7 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <deque>
 #include <functional>
 #include <future>
 #include <map>
@@ -19,6 +20,8 @@
 #include <stop_token>
 #include <thread>
 #include <unordered_map>
+#include <utility>
+#include <variant>
 #include <vector>
 
 #include "lh/input_sink.hpp"
@@ -37,7 +40,7 @@ namespace lh::usb {
 struct DeviceCommandResult {
   DeviceId serial;
   bool powerOff = false;
-  const char* status = "not-connected";  // written / expired / write-failed / not-connected
+  const char* status = "not-connected";  // written / expired / write-failed / not-connected / queue-full
   int bytes = 0;                     // HID return count; not a motor acknowledgement
   std::array<uint8_t, 64> report{};
   int opticalMode = -1;               // >= 0: a light-mode (optical sub-protocol) command
@@ -48,7 +51,7 @@ struct UsbTransportOptions {
   std::string steamLighthouseConfigDir;  // empty = $HOME/.local/share/Steam/config/lighthouse
   std::string capturePath;               // non-empty: write .lhraw capture
   bool recentCapture = false;            // keep the last minutes in memory (SaveRecentCapture)
-  // Called on the reader thread after dispatch. Never called with a transport lock held.
+  // Delivered through the decoder after dispatch.
   std::function<void(const DeviceCommandResult&)> onCommandResult;
   bool fetchConfigIfMissing = true;      // feature 0x10/0x11 + zlib; cache remains preferred
   // Doorman device radios: the images for over-the-air updates (a package's firmwares/radio), and
@@ -305,12 +308,37 @@ class UsbTransport {
     uint64_t lightPackets = 0, imuPackets = 0;
     int wakes = 0;
   };
+  // Once handed to the reader an endpoint can also have work on the control thread.
+  // The reader never waits for io. Only it retires an endpoint, under io, before closing it.
+  enum class VersionWrite { Idle, Queued, Deferred };
+  struct Active : Open {
+    explicit Active(Open&& o) : Open(std::move(o)) {}
+    std::mutex io;
+    bool paired = false, serving = false;
+    VersionWrite versionWrite = VersionWrite::Idle;
+  };
+  using Endpoint = std::shared_ptr<Active>;
+  struct HapticCommand {
+    std::string serial; std::array<uint8_t, 64> report; double deadline; bool powerOff = false;
+    int opticalMode = -1;  // light-mode command: wired devices take another report (below)
+    DeviceCommandResult Result(const char* status) const { return {serial, powerOff, status, 0, report, opticalMode}; }
+  };
+  using ReceiverWork = std::function<void(Active&)>;
+  struct ControlJob {
+    Endpoint endpoint;   // empty for Doorman
+    std::variant<ReceiverWork, HapticCommand> work;
+  };
+  void StartReader();
+  void ControlMain();
+  bool QueueControl(ControlJob job);
+  void RunControl(const ControlJob& job);
+  void ServeReceiver(const Endpoint& endpoint);
   // A wireless device sending IMU but no light at all, for seconds on end, is asked for its radio
   // protocol again: a device-info request (ff 83) reaching it as it connects, from another program
   // (Steam's watchdog) or ours, leaves it like that, announcing 2.0 light mode and sending none,
   // until it is switched off and on (a request is what it takes, as after the device check). Asked
   // after 3 s, then backing off to once a minute, so one lying in a drawer costs nothing.
-  void WakeDarkDevice(Open& o, double now);
+  void WakeDarkDevice(const Endpoint& endpoint, double now);
   enum class OpenResult { Failed, Idle, Ready };
   struct OpenSession;
   struct OpenTask;
@@ -329,7 +357,7 @@ class UsbTransport {
   void Enumerate(bool startup, const std::vector<HidEntry>& list, int deadlineMs);
   void TakeOpens(bool startup);
   static constexpr int kOpenDeadlineMs = 5000;
-  void RequestVersion(Open& o);
+  void RequestVersion(const Endpoint& endpoint);
   void Run();
   void ProbeMain();  // hotplug: new interfaces, and receivers with no device connected yet
   static bool FetchRangeModes(hid_device_* dev, int8_t& gyro, int8_t& accel, std::stop_token stop);
@@ -373,7 +401,12 @@ class UsbTransport {
   void PumpDoorman(double now);
   std::map<std::string, double> doormanHoldReq_;   // under doormanMutex_: serial -> seconds asked (HoldDoormanDongle)
   std::map<std::string, double> doormanHeld_;      // reader thread: serial -> until (pump time)  // reader thread
-  std::vector<Open> open_;
+  std::vector<Endpoint> open_;
+  static constexpr size_t kMaxCommands = 64;
+  std::deque<ControlJob> controls_;
+  std::mutex controlMutex_;
+  std::condition_variable controlCv_;
+  std::thread controlThread_;
   // Receivers whose wireless device is not connected yet (owned by the probe thread)
   // and endpoints the probe thread finished setting up (handed to the reader thread).
   std::vector<Open> idle_;
@@ -402,15 +435,13 @@ class UsbTransport {
   host::Sampler hostSampler_;
   mutable std::mutex healthMutex_;
   Health lastMinute_, worstMinute_;
-  int wirelessProtocol_ = 1;
-  struct HapticCommand {
-    std::string serial; std::array<uint8_t, 64> report; double deadline; bool powerOff = false;
-    int opticalMode = -1;  // light-mode command: wired devices take another report (below)
-  };
+  void Dispatch(const HapticCommand& command);
+  void SendCommand(const HapticCommand& command, const Endpoint& endpoint);
+  void CommandResult(const DeviceCommandResult& result);
   std::mutex hapticMutex_;
   std::vector<HapticCommand> haptics_;
   struct PairCommand { std::string receiver; int milliseconds; };
-  std::vector<PairCommand> pairing_;  // under hapticMutex_; read by the reader and probe threads
+  std::vector<PairCommand> pairing_;  // under hapticMutex_, taken by the control and probe threads
   // Run a pending pairing command for `o`'s receiver; true if one was sent.
   bool TakePairing(Open& o);
   // The stock keepalive to a receiver with no device (each probe pass) or a silent one (logged when it changes).

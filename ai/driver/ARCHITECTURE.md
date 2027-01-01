@@ -65,6 +65,14 @@ the log gets a `USB (60 s):` line (longest reader pause, decode lag, reports los
 memory); bug reports' info.txt gets a `host:` section (CPU, RAM, last and worst minute) and
 each Watchman receiver's USB controller/hub path. `lhtool stress` loads a machine for tests.
 
+One control thread handles feature reports for active HID endpoints in order. The queue
+holds up to 64 jobs. A newer pulse replaces a pending pulse for that device, and a pending
+power-off takes precedence. The reader skips a handle while a transfer owns it and keeps
+polling the others. Unplug retires that handle so queued work cannot reach a replacement.
+Shutdown discards queued work and joins the control thread before closing handles.
+Pulses expire after 100 ms. Both the control thread and the Doorman writer check the
+original deadline before sending. The probe still handles idle receivers.
+
 On top of that, `liblh.so` (`include/lh/session.hpp`, `src/runtime/`) is the
 session runtime: one room map shared by all devices, per-device trackers built on the
 verified filter, roles from the device JSON, Index controller input, persistence.

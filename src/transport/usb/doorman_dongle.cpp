@@ -33,6 +33,11 @@ constexpr uint16_t kVid = 0x6767, kPid = 0x0727;
 constexpr double kExtraLatency = 0.0015;
 constexpr double kFeatureTimeout = 0.15;
 
+bool Expired(double deadline) {
+  using namespace std::chrono;
+  return deadline > 0 && duration<double>(steady_clock::now().time_since_epoch()).count() > deadline;
+}
+
 constexpr uint8_t kCmdChannels = 0x27, kCmdHopTuning = 0x30, kCmdHome = 0x36, kCmdRadios = 0x38, kCmdRejoin = 0x33, kCmdSetName = 0x34, kCmdGetName = 0x35, kCmdPacked = 0x37, kCmdInfo = 0x01, kCmdReset = 0x12;
 constexpr size_t kNameMax = 59;   // what the dongle keeps (link.c DML_NAME_MAX): 43 from 0x003B (its pairing list)
 size_t NameMax(int firmware) { return firmware >= 0x003B ? 43 : kNameMax; }
@@ -368,15 +373,16 @@ void DoormanDongle::StartWriter() {
   writerStop_ = false;
   writer_ = std::thread([this] {
     for (;;) {
-      std::array<uint8_t, 65> buf;
+      Write write;
       {
         std::unique_lock lock(writeMutex_);
         writeCv_.wait(lock, [&] { return writerStop_ || !writes_.empty(); });
         if (writerStop_) return;
-        buf = writes_.front();
+        write = writes_.front();
         writes_.pop_front();
       }
-      if (hid_write(writeDev_, buf.data(), buf.size()) < 0) { writeFailed_ = true; return; }
+      if (Expired(write.deadline)) continue;
+      if (hid_write(writeDev_, write.buf.data(), write.buf.size()) < 0) { writeFailed_ = true; return; }
     }
   });
 }
@@ -446,8 +452,8 @@ void DoormanDongle::Close() {
   }
 }
 
-void DoormanDongle::Send(uint8_t cmd, const uint8_t* args, size_t n) {
-  if (!dev_) return;
+void DoormanDongle::Send(uint8_t cmd, const uint8_t* args, size_t n, double deadline) {
+  if (!dev_ || Expired(deadline)) return;
   // Every program on the dongle sees every reply, matched by [cmd][seq]: the driver numbers its
   // commands 1..127, the tools (dongle manager, installer, scripts) 128..255, so a reply to one
   // is never taken for the other's (the manager's slots 6-7 read as the driver's 0-5 dropped them all).
@@ -457,7 +463,7 @@ void DoormanDongle::Send(uint8_t cmd, const uint8_t* args, size_t n) {
   if (writeDev_) {
     {
       std::lock_guard lock(writeMutex_);
-      writes_.push_back(buf);
+      writes_.push_back({buf, deadline});
     }
     writeCv_.notify_one();
   } else if (hid_write(dev_, buf.data(), buf.size()) < 0) {
@@ -467,10 +473,10 @@ void DoormanDongle::Send(uint8_t cmd, const uint8_t* args, size_t n) {
   }
 }
 
-void DoormanDongle::Downlink(int slot, const uint8_t* frame, size_t n) {
+void DoormanDongle::Downlink(int slot, const uint8_t* frame, size_t n, double deadline) {
   uint8_t a[62] = {uint8_t(slot), uint8_t(n)};
   std::memcpy(a + 2, frame, std::min<size_t>(n, 60));
-  Send(kCmdDown, a, 2 + std::min<size_t>(n, 60));
+  Send(kCmdDown, a, 2 + std::min<size_t>(n, 60), deadline);
 }
 
 bool DoormanDongle::TakeChannels(ChannelReport* out) {
@@ -662,7 +668,7 @@ void DoormanDongle::Pump(double now) {
   }
   std::optional<int> pair;
   int pairSlot = -1;
-  std::deque<std::pair<int, std::vector<uint8_t>>> downs;
+  std::deque<Down> downs;
   struct Request { int slot; uint8_t id, tag; };
   std::vector<Request> requests;
   {
@@ -676,8 +682,9 @@ void DoormanDongle::Pump(double now) {
     for (auto& w : featureWaits_)
       if (w->sent && !w->done && w->slot >= 0 && w->slot < kSlots) reading[w->slot] = true;
     for (auto it = downlinks_.begin(); it != downlinks_.end();) {
-      if (it->first >= 0 && it->first < kSlots && reading[it->first]) { ++it; continue; }
-      if (it->first >= 0 && it->first < kSlots) readsAfter_[it->first] = now + 0.05;
+      if (Expired(it->deadline)) { it = downlinks_.erase(it); continue; }
+      if (reading[it->slot]) { ++it; continue; }
+      readsAfter_[it->slot] = now + 0.05;
       downs.push_back(std::move(*it));
       it = downlinks_.erase(it);
     }
@@ -694,9 +701,9 @@ void DoormanDongle::Pump(double now) {
     const uint8_t args[4] = {uint8_t(std::clamp((*pair + 999) / 1000, 0, 255)), uint8_t(pairSlot + 1), 0, 1};
     Send(kCmdPair, args, sizeof args);
   }
-  for (auto& [slot, frame] : downs) {
-    Downlink(slot, frame.data(), frame.size());
-    if (slot >= 0 && slot < kSlots) slots_[slot].hostBusyT = now;
+  for (auto& [slot, frame, deadline] : downs) {
+    Downlink(slot, frame.data(), frame.size(), deadline);
+    slots_[slot].hostBusyT = now;
   }
   for (const auto& r : requests) {
     const uint8_t f[3] = {0xC5, r.tag, r.id};   // the radio answers [0xC4][tag][reply]
@@ -1822,6 +1829,7 @@ void DoormanDongle::Detach(int slot, bool handedOver) {
   {
     std::lock_guard lock(mutex_);
     std::erase_if(eps_, [&](const EndpointInfo& e) { return e.serial == s.serial; });
+    std::erase_if(downlinks_, [&](const Down& d) { return d.slot == slot; });
   }
   log_(LogLevel::Info, s.serial + ": disconnected from Doorman Dongle " + serial_ + " slot " + std::to_string(slot));
 }
@@ -1844,12 +1852,14 @@ void DoormanDongle::DeviceGone(const DeviceId& serial) {
     if (st.serial == serial) st.serial.clear();
 }
 
-bool DoormanDongle::Command(const DeviceId& serial, const std::array<uint8_t, 64>& report, const char** status, size_t size) {
+bool DoormanDongle::Command(const DeviceId& serial, const std::array<uint8_t, 64>& report, const char** status, double deadline, size_t size) {
   int slot = -1;
   {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_, writeMutex_);
     for (auto& e : eps_) if (e.serial == serial && e.kind == EndpointKind::Imu) slot = e.iface;
-    if (slot < 0) return false;
+    if (slot < 0 || slot >= kSlots) return false;
+    if (Expired(deadline)) { *status = "expired"; return true; }
+    if (downlinks_.size() + writes_.size() >= 64) { *status = "queue-full"; return true; }
     // Radio 'P' frame, as Valve's dongles tunnel host feature reports to a device's main MCU
     // (HTC's and Valve's main firmwares, and ours, all read it this way):
     //   [0xff][cmd][len][data] -> [P][cmd][len][data]   (command; cmd >= 0x80)
@@ -1862,7 +1872,7 @@ bool DoormanDongle::Command(const DeviceId& serial, const std::array<uint8_t, 64
       const size_t n = std::min<size_t>(std::max<size_t>(size, 2), 60);
       frame.insert(frame.end(), report.begin(), report.begin() + long(n));
     }
-    downlinks_.emplace_back(slot, std::move(frame));
+    downlinks_.push_back({slot, std::move(frame), deadline});
   }
   *status = "written";
   return true;
