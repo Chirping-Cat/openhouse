@@ -308,6 +308,7 @@ void OpenInterfaces(const std::array<std::string, kDoormanInterfaces>& paths,
 }  // namespace
 
 bool DoormanDongle::Open(const DoormanDongleFound& found, double now) {
+  if (HandoverPending()) return false;
   if (dev_ || TakeOpened()) return true;
   if (opener_.joinable() || now < nextOpen_) return false;   // still opening, or tried less than 2 s ago
   nextOpen_ = now + 2.0;
@@ -405,7 +406,19 @@ void DoormanDongle::StopWriter() {
 
 void DoormanDongle::Drop() {
   if (!dev_) return;
-  StopWriter();
+  DisconnectSlots();
+  CloseHandles();
+}
+
+void DoormanDongle::DisconnectSlots() {
+  dev_ = nullptr;   // the handles stay in devs_ until CloseHandles
+  {
+    std::lock_guard lock(mutex_);
+    opened_ = false;
+    for (auto& w : featureWaits_) w->done = true;
+    featureWaits_.clear();
+  }
+  cv_.notify_all();
   // Each slot is forgotten as when its device turns off: plugged back in, the dongle's devices are
   // identified and attached again. Keeping the serial meant nothing re-attached them (listed in
   // SteamVR, never tracked).
@@ -424,29 +437,56 @@ void DoormanDongle::Drop() {
     frag_[i].clear();
     packSeq_[i] = -1;
   }
+}
+
+void DoormanDongle::CloseHandles() {
+  StopWriter();
   for (auto& d : devs_) if (d) { hid_close(d); d = nullptr; }
-  dev_ = nullptr;
-  {
-    std::lock_guard lock(mutex_);
-    opened_ = false;
-  }
   log_(LogLevel::Info, "Doorman Dongle " + serial_ + " closed");
 }
 
+bool DoormanDongle::BeginHandover() {
+  if (closing_.valid()) return true;
+  // Reserve the worker first. If it cannot start, leave the live dongle alone.
+  std::promise<void> detached;
+  try {
+    closing_ = std::async(std::launch::async, [this, ready = detached.get_future()] {
+      ready.wait();
+      FinishClose();
+    });
+  } catch (const std::system_error&) {
+    log_(LogLevel::Error, "Doorman Dongle " + serial_ + ": could not start handover");
+    return false;
+  }
+  // Endpoint removal and carrier changes belong to the reader. Only the joins and
+  // handle releases may run concurrently with another dongle's Pump.
+  if (dev_) DisconnectSlots();
+  detached.set_value();
+  return true;
+}
+
+bool DoormanDongle::HandoverPending() {
+  if (!closing_.valid()) return false;
+  if (closing_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return true;
+  closing_.get();
+  return false;
+}
+
 void DoormanDongle::Close() {
-  Drop();
+  if (closing_.valid()) { closing_.get(); return; }
+  if (dev_) DisconnectSlots();
+  FinishClose();
+}
+
+void DoormanDongle::FinishClose() {
+  if (devs_[0]) CloseHandles();
   if (opener_.joinable()) opener_.join();   // still opening: waits for it, and closes what it opened
   for (auto& d : openedDevs_) if (d) { hid_close(d); d = nullptr; }
   if (openedWriteDev_) hid_close(openedWriteDev_);
   openedWriteDev_ = nullptr;
-  {
-    std::lock_guard lock(mutex_);
-    for (auto& w : featureWaits_) w->done = true;
-    featureWaits_.clear();
-  }
-  cv_.notify_all();
   for (auto& s : slots_) {
-    if (s.lookup.valid()) s.lookup.get();
+    // Consume no result from the old connection, even if its lookup threw.
+    if (s.lookup.valid()) { s.lookup.wait(); s.lookup = {}; }
     if (s.worker.joinable()) s.worker.join();
     s.workerDone = false;   // joined here: the next Pump, once it's open again, must not join it again
   }
@@ -497,6 +537,7 @@ void DoormanDongle::SetHopTuning(const DoormanChannelPolicy::HopTuning& tuning) 
 }
 
 void DoormanDongle::Pump(double now) {
+  if (HandoverPending()) return;
   if (!dev_ && !TakeOpened()) return;   // the transport opens it again when it's listed again
   if (std::exchange(reopen_, false)) { Drop(); return; }
   if (writeFailed_) {   // unplugged, or OUT stuck: the writer saw it first
@@ -1971,6 +2012,7 @@ void DoormanDongle::RefreshStatsCache(double now) {     // reader thread: slots_
 bool DoormanDongle::StartRadioUpdate(int slot) {
   if (slot < 0 || slot >= kSlots) return false;
   std::lock_guard lock(mutex_);
+  if (!opened_) return false;
   wantRadioUpdate_[size_t(slot)] = true;
   return true;
 }

@@ -155,8 +155,15 @@ void Ui::Poll(double now) {
   if (startT_ < 0) startT_ = now;
   manager_.Poll(now);
   telemetry_.Poll(now);
-  for (const auto& r : telemetry_.TakeReplies())
+  for (const auto& r : telemetry_.TakeReplies()) {
     if (!r.ok) std::fprintf(stderr, "openhouse-updater: driver: %s\n", r.error.c_str());
+    std::lock_guard lock(*jobMutex_);
+    for (auto& [_, job] : dongleJobs_) {
+      if (!r.id || r.id != job.holdRequest || job.state != "holding") continue;
+      job.holdRequest = 0;
+      if (!r.ok) { job.state = "failed"; job.error = r.error; }
+    }
+  }
   Refresh(now);
   AdvanceRuns(now);
   if (!options_.device.empty() && now - startT_ > 1) StartAsked(now);
@@ -390,9 +397,10 @@ void Ui::StartRadio(DongleView& v, int slot) {
 void Ui::StartDongleUpdate(DongleView& v) {
   const std::string serial = v.state.serial;
   if (DriverRunning()) {
-    telemetry_.SendCommand("{\"cmd\":\"holdDongle\",\"receiver\":\"" + serial + "\",\"seconds\":120}");
+    const auto id = telemetry_.SendCommand("{\"cmd\":\"holdDongle\",\"receiver\":\"" + serial + "\",\"seconds\":120}");
     std::lock_guard lock(*jobMutex_);
-    dongleJobs_[serial] = {"holding", 0, "", now_, true};
+    if (id) dongleJobs_[serial] = {"holding", 0, "", now_, true, false, id};
+    else dongleJobs_[serial] = {"failed", 0, TR("Could not request the dongle from openhouse"), now_};
     return;
   }
   WriteDongle(v);
@@ -570,12 +578,13 @@ void Ui::AdvanceRuns(double now) {
         }
       }
     }
-    // The driver has let go of it (it closes within a pass; a moment more for the OS): written now.
+    // Wait for the matching release reply. Keep the grace period for older drivers that reply on enqueue.
     bool write = false;
     {
       std::lock_guard lock(*jobMutex_);
       auto it = dongleJobs_.find(v.state.serial);
-      if (it != dongleJobs_.end() && it->second.state == "holding" && now - it->second.startT > 1.5) write = true;
+      if (it != dongleJobs_.end() && it->second.state == "holding" && !it->second.holdRequest &&
+          DriverRunning() && now - it->second.startT > 1.5 && now - it->second.startT < 15) write = true;
       // The dongle back after its restart.
       if (it != dongleJobs_.end() && it->second.state == "restarting" && !v.firmwareOld) it->second.state = "done";
     }
@@ -585,6 +594,10 @@ void Ui::AdvanceRuns(double now) {
   {
     std::lock_guard lock(*jobMutex_);
     for (auto& [serial, j] : dongleJobs_) {
+      if (j.state == "holding" && (!DriverRunning() || now - j.startT >= 15)) {
+        j.state = "failed";
+        j.error = TR("Timed out waiting for openhouse to release the dongle");
+      }
       // gone and never back with the new firmware
       if (j.state == "restarting" && now - j.startT > (j.valve ? 90 : 30)) { j.state = "failed"; j.error = TR("it didn't come back: unplug it and plug it back in"); }
       // over: the driver takes it back

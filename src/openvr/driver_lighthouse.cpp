@@ -2653,8 +2653,18 @@ class Provider : public IServerTrackedDeviceProvider {
       if (j.contains("id")) reply["id"] = j.at("id");
       try {
         std::string error;
-        reply["ok"] = RunCommand(j, &error);
         const auto cmd = j.value("cmd", "");
+        if (session_ && cmd == "holdDongle") {
+          const auto serial = j.value("receiver", "");
+          const auto seconds = std::clamp(j.value("seconds", 120.0), 0.0, 600.0);
+          session_->HoldDoormanDongle(serial, seconds, [client = c.client, reply](bool ok) mutable {
+            reply["ok"] = ok;
+            if (!ok) reply["error"] = "dongle handover cancelled";
+            g_telemetry.Reply(client, reply.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace));
+          });
+          continue;
+        }
+        reply["ok"] = RunCommand(j, &error);
         if (reply["ok"] == true && (cmd == "basePower" || cmd == "baseChannel" || cmd == "baseScan"))
           reply["queued"] = true;
         if (!error.empty()) reply["error"] = error;
@@ -2806,10 +2816,6 @@ class Provider : public IServerTrackedDeviceProvider {
     if (cmd == "pair") {
       const double seconds = std::clamp(j.value("seconds", 30.0), 0.0, 300.0);
       return session_->SetPairing(text("receiver"), seconds) || (*error = "no receiver " + text("receiver"), false);
-    }
-    if (cmd == "holdDongle") {
-      session_->HoldDoormanDongle(text("receiver"), std::clamp(j.value("seconds", 120.0), 0.0, 600.0));
-      return true;
     }
     if (cmd == "baseStations") {
       // {"cmd":"baseStations","manage":B,"autoPower":B,"sleep":"standby"|"off"}: any of them

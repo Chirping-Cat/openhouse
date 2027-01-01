@@ -290,8 +290,9 @@ class SessionImpl final : public Session, public InputSinkBase {
     return usb_ && usb_->SetReceiverName(receiver, name);
   }
   bool StartRadioUpdate(const std::string& receiver) override { return usb_ && usb_->StartRadioUpdate(receiver); }
-  void HoldDoormanDongle(const std::string& serial, double seconds) override {
-    if (usb_) usb_->HoldDoormanDongle(serial, seconds);
+  void HoldDoormanDongle(const std::string& serial, double seconds, std::function<void(bool)> done) override {
+    if (usb_) usb_->HoldDoormanDongle(serial, seconds, std::move(done));
+    else if (done) done(false);
   }
   bool SetPairing(const std::string& receiver, double seconds) override {
     return usb_ && usb_->SetPairing(receiver, int(std::lround(seconds * 1000)));

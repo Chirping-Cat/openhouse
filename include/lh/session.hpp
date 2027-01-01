@@ -424,7 +424,10 @@ class Session {
   virtual bool StartRadioUpdate(const std::string& receiver) { (void)receiver; return false; }
   // openhouse: lets go of a Doorman Dongle ("OHDG-...") for `seconds` so another program has it to itself
   // (openhouse-updater writing its firmware); 0 takes it back.
-  virtual void HoldDoormanDongle(const std::string& serial, double seconds) { (void)serial; (void)seconds; }
+  // Completion can run on the USB thread. A positive hold succeeds only after handle release.
+  virtual void HoldDoormanDongle(const std::string&, double, std::function<void(bool)> done = {}) {
+    if (done) done(false);
+  }
   // openhouse: the role and repeater status of each Doorman Dongle whose firmware has repeaters.
   virtual std::vector<DoormanRepeaterStatus> DoormanDongles() const { return {}; }
   // Stores a name on an openhouse slot ("OHDG-.../3"); false if there's no such slot.

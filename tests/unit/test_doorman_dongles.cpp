@@ -235,6 +235,11 @@ std::vector<HidEntry> ListHid(uint16_t vid) {
 struct UsbTransportTestAccess {
   static void Scan(UsbTransport& t) { t.ScanDoorman(); }
   static void Pump(UsbTransport& t, double now) { t.PumpDoorman(now); }
+  static void GateLookup(UsbTransport& t, std::future<std::string> pending) {
+    auto& slot = t.doorman_.front()->slots_[1];
+    slot.lookupSerial = slot.serial;
+    slot.lookup = std::move(pending);
+  }
   static void AddEndpoint(UsbTransport& t, const std::string& path, const DeviceId& serial,
                           EndpointKind kind = EndpointKind::Wireless) {
     UsbTransport::Open endpoint;
@@ -478,6 +483,18 @@ class Doorman : public testing::Test {
     t += 0.3;
     Access::Scan(*transport);
     Access::Pump(*transport, t);
+  }
+  bool HoldAndWait() {
+    auto answer = std::make_shared<std::promise<bool>>();
+    auto result = answer->get_future();
+    transport->HoldDoormanDongle("OHDG-TESTA", 120, [answer](bool ok) { answer->set_value(ok); });
+    Step();
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (result.wait_for(std::chrono::milliseconds(1)) != std::future_status::ready) {
+      if (std::chrono::steady_clock::now() >= until) return false;
+      Access::Pump(*transport, t);
+    }
+    return result.get();
   }
   static void Queue(const std::string& path, std::vector<uint8_t> report) {
     std::lock_guard lock(fake::m);
@@ -2911,14 +2928,78 @@ TEST_F(DoormanRadioUpdate, WithoutAnImageItFailsAndSaysWhy) {
 }
 
 // openhouse-updater writing a dongle's firmware: the transport lets go of it until it's given back.
+TEST_F(Doorman, HandoverDoesNotWaitOnTheReaderForAPendingConfig) {
+  using namespace std::chrono_literals;
+  Plug("A", L"TESTA");
+  Plug("B", L"TESTB");
+  Step();
+  Connect("A", 1, kA1, 0b10);
+  std::promise<std::string> gate;
+  Access::GateLookup(*transport, gate.get_future());
+  auto ack = std::make_shared<std::promise<bool>>();
+  auto result = ack->get_future();
+  transport->HoldDoormanDongle("OHDG-TESTA", 120, [ack](bool ok) { ack->set_value(ok); });
+  Queue("B0", Live(0b10));
+  auto pass = std::async(std::launch::async, [&] { Step(); });
+  const bool responsive = pass.wait_for(500ms) == std::future_status::ready;
+  if (!responsive) gate.set_value("");   // don't hang a failing test
+  pass.get();
+  ASSERT_TRUE(responsive);
+  EXPECT_EQ(EndpointsOf(Serial(kA1)), 0u);
+  EXPECT_TRUE(fake::Open("B0")->input.empty());
+  EXPECT_EQ(result.wait_for(0s), std::future_status::timeout);
+  gate.set_value("stale");
+  for (int i = 0; i < 1000 && result.wait_for(1ms) != std::future_status::ready; ++i)
+    Access::Pump(*transport, t);
+  ASSERT_EQ(result.wait_for(0s), std::future_status::ready);
+  ASSERT_TRUE(result.get());
+  for (int i = 0; i < 4; ++i) EXPECT_EQ(fake::Open("A" + std::to_string(i)), nullptr);
+}
+
+TEST_F(Doorman, ReleaseWhileClosingCannotReopenOrReuseTheOldConfig) {
+  using namespace std::chrono_literals;
+  Plug("A", L"TESTA");
+  Step();
+  Connect("A", 1, kA1, 0b10);
+  std::promise<std::string> gate;
+  Access::GateLookup(*transport, gate.get_future());
+  auto cancelled = std::make_shared<std::promise<bool>>();
+  auto result = cancelled->get_future();
+  transport->HoldDoormanDongle("OHDG-TESTA", 120, [cancelled](bool ok) { cancelled->set_value(ok); });
+  auto pass = std::async(std::launch::async, [&] { Step(); });
+  const bool responsive = pass.wait_for(500ms) == std::future_status::ready;
+  if (!responsive) gate.set_value("");
+  pass.get();
+  ASSERT_TRUE(responsive);
+  transport->HoldDoormanDongle("OHDG-TESTA", 0);
+  for (int i = 0; i < 10; ++i) Step();  // far past the reopen interval
+  ASSERT_EQ(result.wait_for(0s), std::future_status::ready);
+  EXPECT_FALSE(result.get());
+  {
+    std::lock_guard lock(fake::m);
+    EXPECT_EQ(fake::handles.size(), 4u);
+  }
+  gate.set_value("stale");
+  for (int i = 0; i < 1000; ++i) {
+    Step();
+    { std::lock_guard lock(fake::m); if (fake::handles.size() > 4) break; }
+    std::this_thread::sleep_for(1ms);
+  }
+  ASSERT_NE(fake::Open("A0"), nullptr);
+  EXPECT_EQ(EndpointsOf(Serial(kA1)), 0u);
+  Connect("A", 1, kA2, 0b10);
+  EXPECT_EQ(EndpointsOf(Serial(kA2)), 3u);
+  transport->Stop();
+  for (const auto& h : fake::handles) EXPECT_EQ(h->closes, 1);
+}
+
 TEST_F(Doorman, AHeldDongleIsClosedUntilTakenBack) {
   Plug("A", L"TESTA");
   Step();
   Connect("A", 1, kA1, 0b10);
   ASSERT_NE(fake::Open("A0"), nullptr);
   ASSERT_EQ(EndpointsOf(Serial(kA1)), 3u);
-  transport->HoldDoormanDongle("OHDG-TESTA", 120);
-  Step(); Step();
+  ASSERT_TRUE(HoldAndWait());
   EXPECT_EQ(fake::Open("A0"), nullptr);       // every handle closed
   EXPECT_EQ(EndpointsOf(Serial(kA1)), 0u);    // its device dropped
   for (int i = 0; i < 5; ++i) Step();
@@ -3099,8 +3180,7 @@ TEST_F(Doorman, AUsbReportLeftFromBeforeAnOpenIsNotLogged) {
   for (int i = 0; i < 8; ++i) Step();
   Queue("A0", Info(0x0056));
   Step();
-  transport->HoldDoormanDongle("OHDG-TESTA", 120);   // closed and opened again with no fault
-  Step();
+  ASSERT_TRUE(HoldAndWait());   // closed and opened again with no fault
   transport->HoldDoormanDongle("OHDG-TESTA", 0);
   for (int i = 0; i < 10 && !fake::Open("A0"); ++i) Step();
   Queue("A0", Usb(0, 0, 2000));   // read before this open's info reply
@@ -3387,8 +3467,7 @@ TEST_F(Doorman, AHoldWhileAConfigIsReadDoesNotJoinItsReaderTwice) {
   Queue("A1", Ident(1, 0xA003));   // no cached config: read over the radio
   Step();
   ASSERT_GT(sink.CountContaining("reading device config over the radio"), 0u);
-  transport->HoldDoormanDongle("OHDG-TESTA", 120);
-  Step();
+  ASSERT_TRUE(HoldAndWait());
   ASSERT_EQ(fake::Open("A0"), nullptr);
   transport->HoldDoormanDongle("OHDG-TESTA", 0);
   for (int i = 0; i < 10 && !fake::Open("A0"); ++i) ASSERT_NO_THROW(Step());
