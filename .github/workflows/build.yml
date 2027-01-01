@@ -4,6 +4,10 @@
 # firmware, signed Windows binaries) are build-and-sign.yml, which runs this with release: true.
 name: build
 
+# A nightly caller grants attestation permissions. Only the isolated attest job needs them.
+permissions:
+  contents: read
+
 on:
   push:
   pull_request:
@@ -406,7 +410,7 @@ jobs:
     needs: [windows-package, linux-package]
     if: >-
       github.repository == 'Chirping-Cat/openhouse' &&
-      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule') &&
       (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v'))
     runs-on: ubuntu-24.04
     timeout-minutes: 5
