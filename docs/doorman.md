@@ -179,6 +179,8 @@ A repeater is a second dongle you place somewhere else in your room. When your m
 
 **Repeaters do not require any setup!** Any Doorman dongle that has nothing connected to it becomes a repeater when it hears a dongle with devices. If you turn on one of its own devices or pair something to it, it goes back to being a normal dongle
 
+If a repeater isn't plugged into a PC (like on a charger), it leaves its devices to the dongle on your PC. It only takes one if no other dongle does
+
 The radios in NekoVR and Tundra receivers don't do this, as they're right next to each other and it wouldn't help. You can turn it on from the dongle manager if you want to
 
 - A main dongle can use up to 2 repeaters (**R1** and **R2** in the dongle manager)
