@@ -61,10 +61,29 @@ constexpr int kDoormanInterfaces = 5;   // the most a dongle has (2 in compatibi
 // Older than the firmware this driver was built with (doorman/common/doorman_versions.h).
 bool DongleOutdated(int firmware);
 bool RadioOutdated(uint32_t radio);
-// Where the radio images for over-the-air updates are (a package's firmwares/radio); "" none. Any thread.
-void SetRadioImageDirectory(const std::string& dir);
-// The image for a radio's family from there (nullptr: none, *error why).
-std::shared_ptr<const radio::Image> RadioImageFor(uint32_t radio, std::string* error);
+// Shared by the slots and dongles of one transport. Only the reader touches the
+// cache. Each loader owns its inputs and returns a complete result, including failure.
+class RadioImages {
+ public:
+  explicit RadioImages(const std::string& dir) : dir_(dir) {}
+  struct Result {
+    std::shared_ptr<const radio::Image> image;
+    std::string error;
+  };
+  const Result* Poll(uint32_t version, double now);  // null while loading
+  void Clear() { entries_.clear(); }  // after the reader stops, joins any outstanding loads
+
+ private:
+  friend struct UsbTransportTestAccess;
+  struct Entry {
+    std::future<Result> loading;
+    Result result;
+    double retryAt = 0;
+  };
+  std::string dir_;
+  std::map<radio::Family, Entry> entries_;
+  std::function<void()> beforeRead_;  // tests can hold a read open
+};
 
 // A device radio's over-the-air update, as a dongle runs it (DoormanDongle::StartRadioUpdate).
 enum class RadioUpdateState {
@@ -129,7 +148,8 @@ class DoormanDongle {
   // serial: "OHDG-..." (DoormanDongleFound::serial). carriers: shared by every dongle of one
   // transport (nullptr: no check).
   DoormanDongle(std::string serial, IInputSink* sink, DecodeQueue* decoder, RawCaptureWriter* capture,
-                std::atomic<uint16_t>* nextEp, std::string steamConfigDir, LogFn log, DoormanCarriers* carriers = nullptr);
+                std::atomic<uint16_t>* nextEp, std::string steamConfigDir, LogFn log, RadioImages& images,
+                DoormanCarriers* carriers = nullptr);
   ~DoormanDongle();
 
   // Reader thread. Starts opening the dongle's interfaces on a thread of its own (at most one
@@ -202,7 +222,7 @@ class DoormanDongle {
   std::vector<SlotStat> SlotStats() const;
   // The dongle's repeater role and status (role -1: firmware without repeaters). Safe from any thread.
   DoormanRepeaterStatus Repeater() const;
-  // Updates a slot's device radio over the air to the image for its family (SetRadioImageDirectory).
+  // Updates a slot's device radio over the air to the image for its family.
   // A device that's off is updated once it's turned on. Any thread; false: no such slot.
   bool StartRadioUpdate(int slot);
   // Devices whose radio isn't this openhouse's (radio::Outdated: older or newer) get their update started on their own.
@@ -317,7 +337,7 @@ class DoormanDongle {
   void OnRadioStatus(int slot, const uint8_t* f, int n);
   void OnAirReply(int slot, double now, const uint8_t* f, int n);
   void RunRadioUpdate(int slot, double now);
-  void BeginRadioUpdate(int slot, double now);
+  void BeginRadioUpdate(int slot, double now, const RadioImages::Result& loaded);
   bool WaitToResume(int slot, double now);      // lost while sending: wait, then ResumeRadioUpdate
   void ResumeRadioUpdate(int slot, double now);
   void RestartIntoRadio(int slot, double now);
@@ -349,6 +369,7 @@ class DoormanDongle {
   std::atomic<uint16_t>* nextEp_;
   std::string steamConfigDir_;
   LogFn log_;
+  RadioImages& images_;
   DoormanCarriers* carriers_;
 
   hid_device_* dev_ = nullptr;

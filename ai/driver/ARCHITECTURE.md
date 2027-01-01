@@ -65,6 +65,10 @@ the log gets a `USB (60 s):` line (longest reader pause, decode lag, reports los
 memory); bug reports' info.txt gets a `host:` section (CPU, RAM, last and worst minute) and
 each Watchman receiver's USB controller/hub path. `lhtool stress` loads a machine for tests.
 
+The USB reader polls a radio image cache shared by all of its Doorman dongles.
+Each radio family has at most one file read and validation in progress. Successes
+last until transport shutdown. Failed reads can be retried after a minute.
+
 For a Doorman firmware handover, the reader detaches the slots and stops routing to
 that dongle. An owned worker closes its handles and waits for any opener, writer and
 configuration reads. A hold reply waits for completion. An early release cancels the

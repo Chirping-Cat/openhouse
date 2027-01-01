@@ -235,6 +235,22 @@ std::vector<HidEntry> ListHid(uint16_t vid) {
 struct UsbTransportTestAccess {
   static void Scan(UsbTransport& t) { t.ScanDoorman(); }
   static void Pump(UsbTransport& t, double now) { t.PumpDoorman(now); }
+  static void BeforeImageRead(UsbTransport& t, std::function<void()> hook) {
+    t.radioImages_.beforeRead_ = std::move(hook);
+  }
+  static bool LoadingImage(UsbTransport& t) {
+    for (const auto& [_, entry] : t.radioImages_.entries_)
+      if (entry.loading.valid()) return true;
+    return false;
+  }
+  static RadioUpdateState CheckRadio(UsbTransport& t, size_t dongle, int slot, uint32_t radio, double now) {
+    auto& d = *t.doorman_.at(dongle);
+    auto& s = d.slots_[slot];
+    s.active = true;
+    s.radio = radio;
+    d.RunRadioUpdate(slot, now);
+    return s.job.state;
+  }
   static void GateLookup(UsbTransport& t, std::future<std::string> pending) {
     auto& slot = t.doorman_.front()->slots_[1];
     slot.lookupSerial = slot.serial;
@@ -2717,7 +2733,11 @@ class DoormanRadioUpdate : public Doorman {
     return {};
   }
   void StepUntil(const std::function<bool()>& done, int steps = 400) {
-    for (int i = 0; i < steps && !done(); ++i) Step();
+    for (int i = 0; i < steps && !done(); ++i) {
+      Step();
+      // Fake time advances 300 ms per pass. Give a real disk worker time to run.
+      if (Access::LoadingImage(*transport)) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
   }
 };
 
@@ -2913,9 +2933,90 @@ TEST_F(DoormanRadioUpdate, ADropWhileCheckingIsJudgedByTheVersionAfterARestart) 
   EXPECT_EQ(radio.opens, 1);           // not sent again
 }
 
+TEST_F(DoormanRadioUpdate, SlowFirmwareReadDoesNotDelayAnotherReceiverOrUpdateAChangedRadio) {
+  using namespace std::chrono_literals;
+  radio.version = DML_RADIO_MIN_HTC;
+  Restart(true);
+  auto started = std::make_shared<std::promise<void>>();
+  auto loading = started->get_future();
+  std::promise<void> release;
+  auto gate = release.get_future().share();
+  auto reads = std::make_shared<std::atomic<int>>(0);
+  Access::BeforeImageRead(*transport, [started, gate, reads] {
+    if (++*reads == 1) started->set_value();
+    gate.wait_for(3s);   // a broken synchronous implementation must still finish
+  });
+  Plug("A", L"TESTA");
+  Plug("B", L"TESTB");
+  Step();
+  const auto start = std::chrono::steady_clock::now();
+  Connect("A", 1, kA1, 0b10);
+  StepUntil([&] { return loading.wait_for(0s) == std::future_status::ready; });
+  ASSERT_EQ(loading.wait_for(0s), std::future_status::ready);
+  Queue("B0", Live(0b10));
+  Step();
+  EXPECT_TRUE(fake::Open("B0")->input.empty());
+  EXPECT_LT(std::chrono::steady_clock::now() - start, 1s);
+  EXPECT_EQ(radio.opens, 0);
+  // The device reports its current version before the first lookup returns.
+  Access::CheckRadio(*transport, 0, 1, DML_VERSION_HTC, t);
+  release.set_value();
+  ASSERT_TRUE(transport->StartRadioUpdate("OHDG-TESTA/1"));
+  StepUntil([&] { return Slot1().update == "done"; });
+  EXPECT_EQ(Slot1().update, "done");
+  EXPECT_EQ(reads->load(), 1);
+  EXPECT_EQ(radio.opens, 0);
+}
+
+TEST_F(DoormanRadioUpdate, MissingImageIsSharedAcrossSlotsAndRecoversOnRetry) {
+  using namespace std::chrono_literals;
+  using State = lh::usb::RadioUpdateState;
+  const auto file = images / "doorman-radio-neo.bin";
+  fs::remove(file);
+  Restart(true);
+  auto reads = std::make_shared<std::atomic<int>>(0);
+  Access::BeforeImageRead(*transport, [reads] { ++*reads; });
+  Plug("A", L"TESTA");
+  Plug("B", L"TESTB");
+  Step();
+  const auto check = [&](size_t dongle, int slot, double now) {
+    return Access::CheckRadio(*transport, dongle, slot, DML_RADIO_MIN_HTC, now);
+  };
+  for (int i = 0; i < 1000; ++i) {
+    const auto a = check(0, 1, t), b = check(0, 2, t), c = check(1, 1, t);
+    if (a == State::Failed && b == State::Failed && c == State::Failed) break;
+    std::this_thread::sleep_for(1ms);
+  }
+  EXPECT_EQ(check(0, 1, t), State::Failed);
+  EXPECT_EQ(check(0, 2, t), State::Failed);
+  EXPECT_EQ(check(1, 1, t), State::Failed);
+  std::ofstream(file, std::ios::binary) << TestRadioImage(DML_VERSION_HTC);
+  EXPECT_EQ(check(0, 1, t + 59), State::Failed);
+  EXPECT_EQ(reads->load(), 1);
+  for (int i = 0; i < 1000 && check(0, 1, t + 61) == State::Failed; ++i)
+    std::this_thread::sleep_for(1ms);
+  EXPECT_EQ(radio.opens, 1);
+  EXPECT_EQ(reads->load(), 2);
+}
+
+TEST_F(DoormanRadioUpdate, InvalidImageIsReadOnceAndNeverSent) {
+  std::ofstream(images / "doorman-radio-neo.bin", std::ios::binary) << "invalid";
+  radio.version = DML_RADIO_MIN_HTC;
+  Restart(true);
+  auto reads = std::make_shared<std::atomic<int>>(0);
+  Access::BeforeImageRead(*transport, [reads] { ++*reads; });
+  Plug("A", L"TESTA");
+  Step();
+  Connect("A", 1, kA1, 0b10);
+  StepUntil([&] { return Slot1().update == "failed"; });
+  EXPECT_EQ(Slot1().update, "failed");
+  EXPECT_FALSE(Slot1().updateError.empty());
+  EXPECT_EQ(reads->load(), 1);
+  EXPECT_FALSE(radio.open);
+}
+
 TEST_F(DoormanRadioUpdate, WithoutAnImageItFailsAndSaysWhy) {
   fs::remove(images / "doorman-radio-neo.bin");
-  lh::usb::SetRadioImageDirectory("");   // forget the image loaded by an earlier test
   radio.version = DML_RADIO_MIN_HTC - 1;
   Restart(true);
   Plug("A", L"TESTA");
