@@ -377,6 +377,7 @@ class UsbTransport {
 #endif
   IInputSink* sink_;
   UsbTransportOptions opts_;
+  RadioImages radioImages_;
   DecodeQueue decoder_;
   RawCaptureWriter capture_;
   // Doorman Dongles, one per USB serial, sorted by serial. The probe thread lists them

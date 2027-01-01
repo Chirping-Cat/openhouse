@@ -84,38 +84,39 @@ const char* const kKeyOtherError = "it's paired with another dongle's key: pair 
 }  // namespace
 
 namespace {
-std::mutex g_radioMutex;
-std::string g_radioDir;
-std::map<int, std::shared_ptr<const radio::Image>> g_radioImages;   // by family, loaded once
+RadioImages::Result LoadRadioImage(const std::string& dir, radio::Family family) {
+  if (family == radio::Family::Unsupported) return {nullptr, "not an openhouse radio"};
+  if (dir.empty()) return {nullptr, "no radio firmware here (reinstall openhouse)"};
+  const std::string name = radio::FileName(family);
+  std::ifstream in(platform::FsPath(dir + "/" + name), std::ios::binary);
+  const std::string bytes{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+  if (bytes.empty()) return {nullptr, name + " is missing (reinstall openhouse)"};
+  auto image = std::make_shared<radio::Image>();
+  std::string error;
+  if (!radio::Parse(bytes, image.get(), &error)) return {nullptr, error};
+  if (image->family != family) return {nullptr, name + " is for another radio"};
+  return {image, {}};
+}
 }  // namespace
 
-void SetRadioImageDirectory(const std::string& dir) {
-  std::lock_guard lock(g_radioMutex);
-  if (dir == g_radioDir) return;
-  g_radioDir = dir;
-  g_radioImages.clear();
-}
-
-std::shared_ptr<const radio::Image> RadioImageFor(uint32_t version, std::string* error) {
-  const radio::Family family = radio::FamilyOf(version);
-  if (family == radio::Family::Unsupported) { *error = "not an openhouse radio"; return nullptr; }
-  std::lock_guard lock(g_radioMutex);
-  if (auto it = g_radioImages.find(int(family)); it != g_radioImages.end()) return it->second;
-  if (g_radioDir.empty()) { *error = "no radio firmware here (reinstall openhouse)"; return nullptr; }
-  const std::string path = g_radioDir + "/" + radio::FileName(family);
-  std::string bytes;
-  {
-    std::ifstream in(platform::FsPath(path), std::ios::binary);
-    bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+const RadioImages::Result* RadioImages::Poll(uint32_t version, double now) {
+  const auto family = radio::FamilyOf(version);
+  auto& entry = entries_[family];
+  if (entry.result.image || now < entry.retryAt) return &entry.result;
+  try {
+    if (!entry.loading.valid()) {
+      entry.loading = std::async(std::launch::async, [dir = dir_, family, before = beforeRead_] {
+        if (before) before();
+        return LoadRadioImage(dir, family);
+      });
+    }
+    if (entry.loading.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return nullptr;
+    entry.result = entry.loading.get();
+  } catch (const std::exception& e) {
+    entry.result = {nullptr, std::string("could not load radio firmware: ") + e.what()};
   }
-  auto image = std::make_shared<radio::Image>();
-  if (bytes.empty() || !radio::Parse(bytes, image.get(), error) || image->family != family) {
-    if (bytes.empty()) *error = std::string(radio::FileName(family)) + " is missing (reinstall openhouse)";
-    else if (error->empty()) *error = std::string(radio::FileName(family)) + " is for another radio";
-    return nullptr;
-  }
-  g_radioImages[int(family)] = image;
-  return image;
+  if (!entry.result.image) entry.retryAt = now + 60;
+  return &entry.result;
 }
 
 const char* RadioUpdateStateName(RadioUpdateState s) {
@@ -218,9 +219,10 @@ void DoormanCarriers::Release(const DeviceId& device, const std::string& dongle,
 }
 
 DoormanDongle::DoormanDongle(std::string serial, IInputSink* sink, DecodeQueue* decoder, RawCaptureWriter* capture,
-                             std::atomic<uint16_t>* nextEp, std::string steamConfigDir, LogFn log, DoormanCarriers* carriers)
+                             std::atomic<uint16_t>* nextEp, std::string steamConfigDir, LogFn log, RadioImages& images,
+                             DoormanCarriers* carriers)
     : serial_(std::move(serial)), sink_(sink), decoder_(decoder), capture_(capture), nextEp_(nextEp),
-      steamConfigDir_(std::move(steamConfigDir)), log_(std::move(log)), carriers_(carriers) {
+      steamConfigDir_(std::move(steamConfigDir)), log_(std::move(log)), images_(images), carriers_(carriers) {
   if (steamConfigDir_.empty()) steamConfigDir_ = platform::SteamConfigDirectory();
 }
 
@@ -2088,11 +2090,10 @@ void DoormanDongle::ResumeRadioUpdate(int slot, double now) {
   AirSend(slot, now, req);
 }
 
-void DoormanDongle::BeginRadioUpdate(int slot, double now) {
+void DoormanDongle::BeginRadioUpdate(int slot, double now, const RadioImages::Result& loaded) {
   Slot& s = slots_[slot];
-  std::string error;
-  auto image = RadioImageFor(s.radio, &error);
-  if (!image) { EndRadioUpdate(slot, now, RadioUpdateState::Failed, error); return; }
+  const auto& image = loaded.image;
+  if (!image) { EndRadioUpdate(slot, now, RadioUpdateState::Failed, loaded.error); return; }
   if (s.keyState == 4) { EndRadioUpdate(slot, now, RadioUpdateState::Failed, kKeyOtherError); return; }   // it would refuse it
   // Already what it runs (asked for from a version remembered before the device said its own): nothing to send.
   if (image->version == s.radio) { s.job.image = image; EndRadioUpdate(slot, now, RadioUpdateState::Done); return; }
@@ -2142,18 +2143,6 @@ void DoormanDongle::RunRadioUpdate(int slot, double now) {
   }
   const bool idle = job.state == RadioUpdateState::None || job.state == RadioUpdateState::Done ||
                     job.state == RadioUpdateState::Failed;
-  // On its own: a radio that isn't this openhouse's (older or newer), once a minute at most after a failed try.
-  if (!want && idle && autoRadioUpdate_ && s.active && RadioOutdated(s.radio) &&
-      (job.state != RadioUpdateState::Failed || now - job.endT > 60)) {
-    // Not when the image here is what it already runs (an install with stale radio images): the update
-    // would change nothing, and sending it, again every minute, cost the device its link each time.
-    std::string error;
-    const auto image = RadioImageFor(s.radio, &error);
-    if (!image || image->version != s.radio) {
-      want = true;
-      job.automatic = true;
-    }
-  }
   if (radio::Incompatible(s.radio) && s.active && !s.incompatibleLogged) {
     s.incompatibleLogged = true;
     char b[200];
@@ -2161,10 +2150,21 @@ void DoormanDongle::RunRadioUpdate(int slot, double now) {
                   unsigned(s.radio));
     log_(LogLevel::Error, (s.serial.empty() ? "Doorman Dongle " + serial_ + " slot " + std::to_string(slot) : std::string(s.serial)) + b);
   }
-  if (want && (idle || job.state == RadioUpdateState::TurnOn || job.state == RadioUpdateState::WaitingForDevice)) {
-    if (s.active && s.radio) BeginRadioUpdate(slot, now);
-    else job.state = RadioUpdateState::WaitingForDevice, job.error.clear();
+  // Recheck the current slot on every pass. An old load finishing cannot start an
+  // update on a device that left or changed family while the disk was busy.
+  if (!want && idle && autoRadioUpdate_ && s.active && RadioOutdated(s.radio) &&
+      (job.state != RadioUpdateState::Failed || now - job.endT > 60)) {
+    const auto* loaded = images_.Poll(s.radio, now);
+    if (!loaded || (loaded->image && loaded->image->version == s.radio)) return;
+    job.automatic = true;
+    BeginRadioUpdate(slot, now, *loaded);
     return;
+  }
+  if (want && (idle || job.state == RadioUpdateState::TurnOn || job.state == RadioUpdateState::WaitingForDevice)) {
+    // Keep a manual request until both the radio and the file result are available.
+    job.automatic = job.resume = false;
+    job.state = RadioUpdateState::WaitingForDevice;
+    job.error.clear();
   }
   switch (job.state) {
     case RadioUpdateState::WaitingForDevice:
@@ -2175,8 +2175,8 @@ void DoormanDongle::RunRadioUpdate(int slot, double now) {
           else RestartIntoRadio(slot, now);
         } else if (job.resume && job.image) {
           ResumeRadioUpdate(slot, now);
-        } else {
-          BeginRadioUpdate(slot, now);
+        } else if (const auto* loaded = images_.Poll(s.radio, now)) {
+          BeginRadioUpdate(slot, now, *loaded);
         }
       }
       return;

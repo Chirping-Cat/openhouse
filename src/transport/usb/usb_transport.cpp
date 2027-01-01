@@ -172,11 +172,10 @@ void ReportDecoder::OnReport(double hostTime, uint16_t epId, bool last, const ui
 // ---------------------------------------------------------------- UsbTransport
 
 UsbTransport::UsbTransport(IInputSink* sink, UsbTransportOptions opts)
-    : sink_(sink), opts_(std::move(opts)), decoder_(sink) {
+    : sink_(sink), opts_(std::move(opts)), radioImages_(opts_.radioImageDir), decoder_(sink) {
   if (opts_.steamLighthouseConfigDir.empty()) {
     opts_.steamLighthouseConfigDir = platform::SteamConfigDirectory();
   }
-  if (!opts_.radioImageDir.empty()) SetRadioImageDirectory(opts_.radioImageDir);
 }
 
 UsbTransport::~UsbTransport() { Stop(); }
@@ -889,7 +888,7 @@ void UsbTransport::PumpDoorman(double now) {
       if (it == dongles.end()) {
         auto dongle = std::make_shared<DoormanDongle>(
             f.serial, sink_, &decoder_, &capture_, &nextEp_, opts_.steamLighthouseConfigDir,
-            [this](LogLevel level, const std::string& text) { Log(level, "%s\n", text.c_str()); }, &doormanCarriers_);
+            [this](LogLevel level, const std::string& text) { Log(level, "%s\n", text.c_str()); }, radioImages_, &doormanCarriers_);
         dongle->SetAutoRadioUpdate(opts_.autoRadioUpdate);
         dongle->SetSaveSteamConfig(opts_.saveSteamConfig);
         const auto bySerial = [](const auto& a, const auto& b) { return a->Serial() < b->Serial(); };
@@ -1273,6 +1272,7 @@ void UsbTransport::Stop() {
     doormanShared_.clear();   // the probe thread has ended
     for (const auto& dongle : dongles) dongle->Close();   // no lock held: detaching calls OnDeviceGone
   }
+  radioImages_.Clear();
   capture_.Close();
 }
 
