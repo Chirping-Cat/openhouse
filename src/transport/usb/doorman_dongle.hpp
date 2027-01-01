@@ -141,7 +141,8 @@ class DoormanDongle {
   std::vector<EndpointInfo> Endpoints() const;
   // A feature report (SET) for a device on this dongle, report id first. [0xff][cmd][len]...
   // reports are sized by their len byte, others by `size`. False: not ours.
-  bool Command(const DeviceId& serial, const std::array<uint8_t, 64>& report, const char** status, size_t size = 0);
+  // The deadline (steady-clock seconds) follows the frame through both queues to the USB write.
+  bool Command(const DeviceId& serial, const std::array<uint8_t, 64>& report, const char** status, double deadline, size_t size = 0);
   // Pairing mode; slot >= 0: into that slot (replacing what's paired there; dongle fw >= 4),
   // -1: the dongle's first free slot. False while the dongle isn't open.
   bool Pair(int milliseconds, int slot = -1);
@@ -300,7 +301,7 @@ class DoormanDongle {
   };
 
   void Drop();
-  void Send(uint8_t cmd, const uint8_t* args, size_t n);
+  void Send(uint8_t cmd, const uint8_t* args, size_t n, double deadline = 0);
   void OnReport(double t, const uint8_t* r, int n, bool last);
   void OnFrame(int slot, double t, const uint8_t* f, int n, bool last);
   void WatchSilent(int slot, double now);
@@ -322,7 +323,7 @@ class DoormanDongle {
   void TakeLookup(int slot);
   void StartConfigFetch(int slot);
   int FeatureRead(int slot, uint8_t* data, size_t size);  // worker thread
-  void Downlink(int slot, const uint8_t* frame, size_t n);
+  void Downlink(int slot, const uint8_t* frame, size_t n, double deadline = 0);
   void RefreshStatsCache(double now);
   void PollRepeater(double now);
   void OnRepeaterReply(double t, uint8_t cmd, int kind, const uint8_t* d);
@@ -352,7 +353,8 @@ class DoormanDongle {
   std::thread writer_;
   std::mutex writeMutex_;
   std::condition_variable writeCv_;
-  std::deque<std::array<uint8_t, 65>> writes_;
+  struct Write { std::array<uint8_t, 65> buf; double deadline; };
+  std::deque<Write> writes_;
   bool writerStop_ = false;
   std::atomic<bool> writeFailed_{false};
   bool outSuspect_ = false;             // a write failed, no info reply since: an unasked usb report counts before one
@@ -403,7 +405,8 @@ class DoormanDongle {
   std::deque<std::shared_ptr<FeatureWait>> featureWaits_;
   uint8_t nextTag_ = 0;
   std::array<double, kSlots> readsAfter_{};   // Pump thread
-  std::deque<std::pair<int, std::vector<uint8_t>>> downlinks_;
+  struct Down { int slot; std::vector<uint8_t> frame; double deadline; };
+  std::deque<Down> downlinks_;
   std::optional<int> pairMs_;
   std::vector<std::pair<int, std::string>> nameWrites_;   // SetName, sent by Pump; under mutex_
   double nextNames_ = 0;

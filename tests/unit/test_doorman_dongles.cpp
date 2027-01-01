@@ -26,6 +26,7 @@
 #include <hidapi/hidapi.h>
 
 #include "usb_transport.hpp"
+#include "haptics.hpp"
 #include "doorman_dongle.hpp"
 #include "../../doorman/common/doorman_versions.h"
 
@@ -41,6 +42,9 @@ struct Handle {
   std::string path;
   std::deque<std::vector<uint8_t>> input;
   std::vector<std::vector<uint8_t>> written;
+  std::deque<int> featureResults;
+  int closes = 0;
+  bool writing = false, overlappingIo = false;
   bool gone = false, closed = false, writeFails = false, readFails = false;   // writeFails: only writes fail (interrupt OUT stuck)
 };
 // Every fake call holds this: a dongle's open and writes can run on threads of their own.
@@ -145,7 +149,11 @@ hid_device* HID_API_CALL hid_open_path(const char* path) {
 }
 void HID_API_CALL hid_close(hid_device* d) {
   std::lock_guard lock(fake::m);
-  reinterpret_cast<fake::Handle*>(d)->closed = true;
+  auto* h = reinterpret_cast<fake::Handle*>(d);
+  if (h->writing) h->overlappingIo = true;
+  ++h->closes;
+  h->closed = true;
+  fake::changed.notify_all();
 }
 int HID_API_CALL hid_set_nonblocking(hid_device*, int) { return 0; }
 int HID_API_CALL hid_send_feature_report(hid_device* d, const unsigned char* data, size_t n) {
@@ -156,18 +164,28 @@ int HID_API_CALL hid_send_feature_report(hid_device* d, const unsigned char* dat
                        [&](const std::string& p) { return h->path.rfind(p, 0) == 0; });
   };
   if (hangs()) {
+    h->writing = true;
     ++fake::featureHanging;
+    fake::changed.notify_all();
     if (!fake::changed.wait_for(lock, fake::kFeatureHangCap, [&] { return !hangs(); })) fake::hangFeatures.clear();
     --fake::featureHanging;
+    h->writing = false;
   }
   if (h->gone) return -1;
   h->written.emplace_back(data, data + n);
+  fake::changed.notify_all();
+  if (!h->featureResults.empty()) {
+    const int result = h->featureResults.front();
+    h->featureResults.pop_front();
+    return result;
+  }
   return int(n);
 }
 int HID_API_CALL hid_get_feature_report(hid_device*, unsigned char*, size_t) { return -1; }
 int HID_API_CALL hid_read(hid_device* d, unsigned char* data, size_t n) {
   std::lock_guard lock(fake::m);
   auto* h = reinterpret_cast<fake::Handle*>(d);
+  if (h->writing) h->overlappingIo = true;
   if (h->gone || h->readFails) return -1;
   if (h->input.empty()) {
     if (fake::endPass) fake::endPass();
@@ -175,6 +193,7 @@ int HID_API_CALL hid_read(hid_device* d, unsigned char* data, size_t n) {
   }
   auto r = h->input.front();
   h->input.pop_front();
+  fake::changed.notify_all();
   // A queued live (0x29) or slots (0x25) reply answers the last request for its first page: it carries that
   // request's seq, taken here because the pass that reads it may have just asked again.
   // (A fake firmware's reply already carries its request's.)
@@ -214,18 +233,48 @@ struct UsbTransportTestAccess {
     endpoint.info.kind = kind;
     endpoint.info.serial = serial;
     t.decoder_.AddEndpoint(endpoint.info);
-    t.open_.push_back(std::move(endpoint));
+    t.open_.push_back(std::make_shared<UsbTransport::Active>(std::move(endpoint)));
   }
   static void SetDeviceCheckResult(UsbTransport& t, const std::string& path, int result) {
     t.runningChecks_.at(path)->result = result;
   }
   static void AgeReceiver(UsbTransport& t) {
-    auto& receiver = t.open_.front();
+    auto& receiver = *t.open_.front();
     if (receiver.lastData > 0) receiver.lastData -= 5;
     receiver.checkUntil -= 5;
   }
-  static bool CheckingReceiver(const UsbTransport& t) { return t.open_.front().checkDevice; }
-  static void AllowReceiverRetry(UsbTransport& t) { t.open_.front().nextCheck = 0; }
+  static bool CheckingReceiver(const UsbTransport& t) { return t.open_.front()->checkDevice; }
+  static void AllowReceiverRetry(UsbTransport& t) { t.open_.front()->nextCheck = 0; }
+  static void RegisterBluetoothReceiver(UsbTransport& t) {
+    auto& receiver = *t.open_.front();
+    receiver.info.pid = 0x2102;
+    t.SetReceiver(receiver, receiver.info.serial);
+  }
+  // The live reader with fake endpoints, without the hotplug scanner.
+  static void StartReader(UsbTransport& t, std::function<void(const DeviceCommandResult&)> callback) {
+    t.opts_.onCommandResult = std::move(callback);
+    t.decoder_.Start();
+    t.StartReader();
+  }
+  // Used only with the control thread already blocked in a fake HID call.
+  static bool WaitForQueued(UsbTransport& t, size_t count) {
+    std::unique_lock lock(t.controlMutex_);
+    return t.controlCv_.wait_for(lock, std::chrono::seconds(2), [&] { return t.controls_.size() >= count; });
+  }
+  static bool WaitForStop(UsbTransport& t) {
+    std::unique_lock lock(t.controlMutex_);
+    return t.controlCv_.wait_for(lock, std::chrono::seconds(2), [&] { return t.stop_.load(); });
+  }
+  static constexpr size_t kMaxCommands = UsbTransport::kMaxCommands;
+  static void RequestLastVersion(UsbTransport& t) {
+    const auto& ep = t.open_.back();
+    std::lock_guard lock(ep->io);
+    t.RequestVersion(ep);
+  }
+  static void DispatchOne(UsbTransport& t) {
+    t.Dispatch(t.haptics_.front());
+    t.haptics_.erase(t.haptics_.begin());
+  }
   // One reader pass (commands, then the dongles); ends at the first empty read.
   static void Pass(UsbTransport& t) {
     fake::endPass = [&t] { t.stop_ = true; };
@@ -236,9 +285,9 @@ struct UsbTransportTestAccess {
   static RawCaptureWriter& Capture(UsbTransport& t) { return t.capture_; }
   static constexpr int kOpenDeadlineMs = UsbTransport::kOpenDeadlineMs;
   // The first endpoint as a Watchman device that negotiates its radio protocol.
-  static void WantVersion(UsbTransport& t) { t.open_.front().wantVersion = true; }
+  static void WantVersion(UsbTransport& t) { t.open_.front()->wantVersion = true; }
   static void Feed(UsbTransport& t, double now, const std::vector<uint8_t>& report) {
-    t.decoder_.OnReport(now, t.open_.front().info.ep, true, report.data(), report.size());
+    t.decoder_.OnReport(now, t.open_.front()->info.ep, true, report.data(), report.size());
   }
   static void Wake(UsbTransport& t, double now) { t.WakeDarkDevice(t.open_.front(), now); }
   static std::vector<int> QueuedLightModes(UsbTransport& t) {
@@ -250,8 +299,8 @@ struct UsbTransportTestAccess {
   // The reader's retry of a request with no transition packet yet; the transition arriving.
   static void Transition(UsbTransport& t, double now) {
     const uint8_t transition[30] = {0x23, 0, 3, 0, 0xe2, 1};
-    t.decoder_.OnReport(now, t.open_.front().info.ep, true, transition, sizeof transition);
-    t.open_.front().versionRequestTime = 0;
+    t.decoder_.OnReport(now, t.open_.front()->info.ep, true, transition, sizeof transition);
+    t.open_.front()->versionRequestTime = 0;
   }
 };
 }  // namespace lh::usb
@@ -1252,6 +1301,212 @@ TEST_F(Doorman, EveryPerDeviceCallReachesTheDongleCarryingTheDevice) {
   const auto slots = Slots();
   EXPECT_EQ(slots.at("OHDG-TESTB/3"), "");
   EXPECT_EQ(slots.at("OHDG-TESTA/0"), Serial(kA1));
+}
+
+class UsbControl : public Doorman {
+ protected:
+  static constexpr auto timeout = std::chrono::seconds(2);
+  std::vector<lh::usb::DeviceCommandResult> results;
+
+  fake::Handle* Add(const std::string& path, uint32_t id, lh::usb::EndpointKind kind = lh::usb::EndpointKind::Wireless) {
+    fake::plugged.push_back({path, L"", 0});
+    Access::AddEndpoint(*transport, path, Serial(id), kind);
+    return fake::Open(path);
+  }
+  void StartReader() {
+    Access::StartReader(*transport, [this](const auto& result) {
+      std::lock_guard lock(fake::m);
+      results.push_back(result);
+      fake::changed.notify_all();
+    });
+  }
+  void TearDown() override {
+    fake::ReleaseFeatures();   // also on a failed assertion
+    Doorman::TearDown();
+  }
+};
+
+TEST_F(UsbControl, BlockedFeatureWriteDoesNotStopReadsOrSendAnExpiredPulse) {
+  Plug("D", L"TESTD");
+  Step();
+  Connect("D", 0, kA2, 1);
+  auto* a = Add("A", kA1);
+  auto* b = Add("B", kB1);
+  auto* c = Add("C", kB2);
+  fake::hangFeatures.insert("A");
+  transport->PowerOff(Serial(kA1));
+  transport->Haptic(Serial(kB1), 160, 1.0, 0.01);
+  transport->Haptic(Serial(kA2), 160, 1.0, 0.01);  // Doorman fallback
+  StartReader();
+
+  std::unique_lock lock(fake::m);
+  ASSERT_TRUE(fake::changed.wait_for(lock, timeout, [&] { return a->writing; }));
+  fake::Unplug("A");
+  c->input.push_back({0x26});
+  EXPECT_TRUE(fake::changed.wait_for(lock, timeout, [&] { return c->input.empty(); }));
+  EXPECT_FALSE(a->closed);
+  // Let the pulse's 100 ms deadline pass while A is still blocked.
+  fake::changed.wait_for(lock, std::chrono::milliseconds(120), [&] { return !a->writing; });
+  fake::ReleaseFeatures();
+  ASSERT_TRUE(fake::changed.wait_for(lock, timeout, [&] { return a->closed && results.size() == 3; }));
+  EXPECT_TRUE(b->written.empty());
+  EXPECT_EQ(Downlinks("D0", 0), 0u);
+  EXPECT_EQ(results[1].serial, Serial(kB1));
+  EXPECT_STREQ(results[1].status, "expired");
+  EXPECT_EQ(results[2].serial, Serial(kA2));
+  EXPECT_STREQ(results[2].status, "expired");
+  EXPECT_FALSE(a->overlappingIo);
+  EXPECT_EQ(a->closes, 1);
+}
+
+TEST_F(UsbControl, DoormanDropsAPulseThatExpiresAfterHandoverToTheDongle) {
+  Plug("D", L"TESTD");
+  Step();
+  Connect("D", 0, kA1, 1);
+  transport->Haptic(Serial(kA1), 160, 1.0, 0.01);
+  Access::DispatchOne(*transport);
+  std::this_thread::sleep_for(std::chrono::milliseconds(120));
+  Step();
+  EXPECT_EQ(Downlinks("D0", 0), 0u);
+  transport->Haptic(Serial(kA1), 160, 1.0, 0.01);
+  Access::Pass(*transport);
+  EXPECT_EQ(Downlinks("D0", 0), 1u);
+}
+
+TEST_F(UsbControl, UnplugRetiresQueuedWritesBeforeClosingTheHandle) {
+  auto* a = Add("A", kA1);
+  auto* b = Add("B", kB1);
+  fake::hangFeatures.insert("A");
+  transport->PowerOff(Serial(kA1));
+  transport->PowerOff(Serial(kB1));
+  StartReader();
+  std::unique_lock lock(fake::m);
+  ASSERT_TRUE(fake::changed.wait_for(lock, timeout, [&] { return a->writing; }));
+  fake::Unplug("B");
+  ASSERT_TRUE(fake::changed.wait_for(lock, timeout, [&] { return b->closed; }));
+  fake::ReleaseFeatures();
+  ASSERT_TRUE(fake::changed.wait_for(lock, timeout, [&] { return results.size() == 2; }));
+  EXPECT_STREQ(results[1].status, "not-connected");
+  EXPECT_EQ(b->closes, 1);
+  EXPECT_TRUE(b->written.empty());
+}
+
+TEST_F(UsbControl, BluetoothCommandCompletesAndPairingDoesNotBlockAnotherReceiver) {
+  auto* a = Add("A-RYB", kA1);
+  auto* b = Add("B", kB1);
+  Access::RegisterBluetoothReceiver(*transport);
+  StartReader();
+  ASSERT_TRUE(transport->SetBluetoothRadio(false));
+  std::unique_lock lock(fake::m);
+  ASSERT_EQ(a->written.size(), 1u);
+  EXPECT_EQ(a->written.front()[1], 0xb5);
+  fake::hangFeatures.insert("A");
+  ASSERT_TRUE(transport->SetPairing("A-RYB", 5000));
+  ASSERT_TRUE(fake::changed.wait_for(lock, timeout, [&] { return a->writing; }));
+  b->input.push_back({0x26});
+  EXPECT_TRUE(fake::changed.wait_for(lock, timeout, [&] { return b->input.empty(); }));
+  fake::ReleaseFeatures();
+  ASSERT_TRUE(fake::changed.wait_for(lock, timeout, [&] { return a->closed; }));
+  ASSERT_EQ(a->written.size(), 2u);
+  EXPECT_EQ(a->written.back()[1], 0xad);
+  EXPECT_FALSE(a->overlappingIo);
+  EXPECT_EQ(a->closes, 1);
+}
+
+TEST_F(UsbControl, WiredModeAndVerbosityStayTogetherAndReportFailedWrites) {
+  auto* wire = Add("wire", kA1, lh::usb::EndpointKind::Imu);
+  wire->featureResults = {64, 64, 64, -1, 64, 1, -1, 1};
+  for (int mode : {0, 1, 0, 1, 0}) transport->SetOpticalSubProtocol(Serial(kA1), mode);
+  StartReader();
+  std::unique_lock lock(fake::m);
+  ASSERT_TRUE(fake::changed.wait_for(lock, timeout, [&] { return results.size() == 5; }));
+  ASSERT_EQ(wire->written.size(), 8u);
+  for (size_t i = 0; i < 6; i += 2) {
+    EXPECT_EQ(wire->written[i][0], 0x04);
+    EXPECT_EQ(wire->written[i][1], (i / 2) % 2);
+    EXPECT_EQ(wire->written[i + 1][0], 0x07);
+  }
+  EXPECT_EQ(wire->written[6][0], 0x04);
+  EXPECT_EQ(wire->written[7][0], 0x04);
+  EXPECT_STREQ(results[0].status, "written");
+  for (size_t i = 1; i < results.size(); ++i) EXPECT_STREQ(results[i].status, "write-failed");
+}
+
+TEST_F(UsbControl, NewPulsesReplacePendingPulsesButNeverAPowerOff) {
+  auto* a = Add("A", kA1);
+  Add("B", kB1);
+  Add("C", kB2);
+  fake::hangFeatures.insert("A");
+  Access::WantVersion(*transport);
+  StartReader();
+  {
+    std::unique_lock lock(fake::m);
+    ASSERT_TRUE(fake::changed.wait_for(lock, timeout, [&] { return a->writing; }));
+  }
+  transport->Haptic(Serial(kB1), 160, 0.25, 0.01);
+  transport->PowerOff(Serial(kB2));
+  ASSERT_TRUE(Access::WaitForQueued(*transport, 2));  // both have left the reader's queue
+  transport->Haptic(Serial(kB1), 160, 1.0, 0.01);
+  transport->Haptic(Serial(kB2), 160, 1.0, 0.01);
+  transport->SetOpticalSubProtocol(Serial(kA1), 1);  // marks the end of the second batch
+  ASSERT_TRUE(Access::WaitForQueued(*transport, 3));
+  fake::ReleaseFeatures();
+  std::unique_lock lock(fake::m);
+  ASSERT_TRUE(fake::changed.wait_for(lock, timeout, [&] { return !results.empty() && results.back().opticalMode == 1; }));
+  ASSERT_EQ(results.size(), 3u);
+  EXPECT_EQ(results[0].serial, Serial(kB2));
+  EXPECT_TRUE(results[0].powerOff);
+  EXPECT_EQ(results[1].serial, Serial(kB1));
+  EXPECT_EQ(results[1].report, lh::usb::HapticReport(160, 1.0, 0.01));
+}
+
+TEST_F(UsbControl, BlockedProtocolRequestBoundsTheQueueAndStopDiscardsPendingWork) {
+  auto* a = Add("A", kA1);
+  auto* b = Add("B", kB1);
+  fake::hangFeatures.insert("A");
+  Access::WantVersion(*transport);
+  StartReader();
+  {
+    std::unique_lock lock(fake::m);
+    ASSERT_TRUE(fake::changed.wait_for(lock, timeout, [&] { return a->writing; }));
+  }
+  for (size_t i = 0; i < Access::kMaxCommands; ++i) transport->SetOpticalSubProtocol(Serial(kB1), 1);
+  ASSERT_TRUE(Access::WaitForQueued(*transport, Access::kMaxCommands));
+  transport->SetOpticalSubProtocol(Serial(kB1), 0);
+  {
+    std::unique_lock lock(fake::m);
+    ASSERT_TRUE(fake::changed.wait_for(lock, timeout, [&] { return !results.empty(); }));
+    EXPECT_STREQ(results.front().status, "queue-full");
+  }
+  auto stopped = std::async(std::launch::async, [&] { transport->Stop(); });
+  EXPECT_TRUE(Access::WaitForStop(*transport));
+  EXPECT_NE(stopped.wait_for(std::chrono::seconds(0)), std::future_status::ready);
+  fake::ReleaseFeatures();
+  stopped.get();
+  EXPECT_TRUE(b->written.empty());
+  EXPECT_FALSE(a->overlappingIo);
+  EXPECT_EQ(a->closes, 1);
+  EXPECT_EQ(b->closes, 1);
+}
+
+TEST_F(UsbControl, VersionRequestRetriesAfterTheControlQueueDrains) {
+  auto* a = Add("A", kA1);
+  auto* b = Add("B", kB1);
+  fake::hangFeatures.insert("A");
+  Access::WantVersion(*transport);
+  StartReader();
+  {
+    std::unique_lock lock(fake::m);
+    ASSERT_TRUE(fake::changed.wait_for(lock, timeout, [&] { return a->writing; }));
+  }
+  for (size_t i = 0; i < Access::kMaxCommands; ++i) transport->SetOpticalSubProtocol(Serial(kA1), 1);
+  ASSERT_TRUE(Access::WaitForQueued(*transport, Access::kMaxCommands));
+  Access::RequestLastVersion(*transport);
+  fake::ReleaseFeatures();
+  std::unique_lock lock(fake::m);
+  ASSERT_TRUE(fake::changed.wait_for(lock, timeout, [&] { return !b->written.empty(); }));
+  EXPECT_EQ(b->written.front()[1], 0x87);
+  EXPECT_EQ(b->written.front()[3], 0);
 }
 
 class WiredWatchmanRouting : public Doorman, public testing::WithParamInterface<int> {};
