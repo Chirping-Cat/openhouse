@@ -1,6 +1,8 @@
 #include "base_station_service.hpp"
 
+#include <algorithm>
 #include <chrono>
+#include <system_error>
 #include <filesystem>
 #include <vector>
 
@@ -11,7 +13,8 @@
 #else
 #include <csignal>
 #include <fcntl.h>
-#include <poll.h>
+#include <pthread.h>
+#include <cerrno>
 #include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -21,6 +24,12 @@ extern char** environ;
 namespace lh::openvr {
 
 namespace {
+using Clock = std::chrono::steady_clock;
+using namespace std::chrono_literals;
+constexpr size_t kQueueLimit = 64;
+std::string Line(const nlohmann::json& j) {
+  return j.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace) + "\n";
+}
 #ifdef _WIN32
 constexpr const char* kExe = "openhouse-basestations.exe";
 #else
@@ -37,82 +46,80 @@ BaseStationService::~BaseStationService() { Stop(""); }
 
 void BaseStationService::Tick(double now) {
   if (stopped_ || running_) return;
-  if (reader_.joinable()) reader_.join();   // the last one's reader, done
+  if (worker_.joinable()) worker_.join();
   if (now < nextStart_) return;
+#ifndef _WIN32
+  if (pid_ > 0 && waitpid(pid_, nullptr, WNOHANG) == 0) return;
+  pid_ = 0;
+#endif
   if (!Spawn()) {
     nextStart_ = now + 60;
     return;
   }
-  // backed off when it keeps dying: 5 s, then up to 5 min
-  nextStart_ = now + backoff_;
-  backoff_ = std::min(backoff_ * 2, 300.0);
-  std::lock_guard l(mutex_);
-  if (!config_.empty()) {
-    const std::string line = config_.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace) + "\n";
-#ifdef _WIN32
-    DWORD n = 0;
-    WriteFile(in_, line.data(), DWORD(line.size()), &n, nullptr);
-#else
-    [[maybe_unused]] const auto n = write(in_, line.data(), line.size());
-#endif
-  }
-}
-
-void BaseStationService::Send(const nlohmann::json& j) {
-  if (!running_) return;
-  const std::string line = j.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace) + "\n";
-  std::lock_guard l(mutex_);
-#ifdef _WIN32
-  DWORD n = 0;
-  if (in_) WriteFile(in_, line.data(), DWORD(line.size()), &n, nullptr);
-#else
-  if (in_ >= 0) [[maybe_unused]] const auto n = write(in_, line.data(), line.size());
-#endif
-}
-
-void BaseStationService::SetConfig(const nlohmann::json& config) {
   {
     std::lock_guard l(mutex_);
-    config_ = config;
-    config_["cmd"] = "config";
+    nextStart_ = now + backoff_;
+    backoff_ = std::min(backoff_ * 2, 300.0);
+    if (!config_.empty()) commands_.push_back(config_);
+    running_ = true;
   }
-  nlohmann::json c = config;
+  try {
+    worker_ = std::thread([this] { PipeLoop(); });
+  } catch (const std::system_error&) {
+    Closed("could not start base station pipe worker");
+  }
+}
+
+bool BaseStationService::Send(const nlohmann::json& j, std::string* error) {
+  auto line = Line(j);
+  std::lock_guard l(mutex_);
+  if (stopped_ || !running_) *error = "base station management isn't running";
+  else if (commands_.size() >= kQueueLimit) *error = "base station command queue full";
+  else if (line.size() > 65536) *error = "base station command too large";
+  else {
+    commands_.push_back(std::move(line));
+    wake_.notify_one();
+    return true;
+  }
+  return false;
+}
+
+bool BaseStationService::SetConfig(const nlohmann::json& config) {
+  auto c = config;
   c["cmd"] = "config";
-  Send(c);
+  auto line = Line(c);
+  std::lock_guard l(mutex_);
+  if (stopped_ || (running_ && commands_.size() >= kQueueLimit)) return false;
+  config_ = std::move(line);
+  if (running_) {
+    commands_.push_back(config_);
+    wake_.notify_one();
+  }
+  return true;
 }
 
 nlohmann::json BaseStationService::Status() const {
   std::lock_guard l(mutex_);
   nlohmann::json s = status_;
   s["running"] = running_.load();
+  if (!commandError_.empty()) s["commandError"] = commandError_;
   return s;
 }
 
 void BaseStationService::Stop(const std::string& state) {
-  if (stopped_) return;
-  stopped_ = true;
-  if (running_) Send({{"cmd", "exit"}, {"state", state}});
-  // Its stdin closed: it ends after the exit (or at once without one). Not waited for, not killed.
   {
     std::lock_guard l(mutex_);
-#ifdef _WIN32
-    if (in_) { CloseHandle(in_); in_ = nullptr; }
-#else
-    if (in_ >= 0) { close(in_); in_ = -1; }
-#endif
+    if (stopped_) return;
+    deadline_ = Clock::now() + 2s;
+    stopped_ = true;
+    // One reserved slot for exit. The deadline covers the backlog, exit and stdout closing.
+    if (running_) commands_.push_back(Line({{"cmd", "exit"}, {"state", state}}));
   }
-  // The helper closes its stdout when it takes the exit (and when it ends): the reader is done within moments.
-  // Not detached: a thread left running in an unloaded driver crashes the host.
-  if (reader_.joinable()) {
-    for (int i = 0; i < 40 && running_; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    if (running_) {
-      quit_ = true;   // a helper that hangs: the reader stops anyway
-#ifdef _WIN32
-      if (readerThread_) CancelSynchronousIo(readerThread_);
+  wake_.notify_one();
+  if (worker_.joinable()) worker_.join();
+#ifndef _WIN32
+  if (pid_ > 0) waitpid(pid_, nullptr, WNOHANG);
 #endif
-    }
-    reader_.join();
-  }
 }
 
 bool BaseStationService::Spawn() {
@@ -130,6 +137,12 @@ bool BaseStationService::Spawn() {
   HANDLE inRead = nullptr, inWrite = nullptr, outRead = nullptr, outWrite = nullptr;
   if (!CreatePipe(&inRead, &inWrite, &sa, 0)) return false;
   if (!CreatePipe(&outRead, &outWrite, &sa, 0)) { CloseHandle(inRead); CloseHandle(inWrite); return false; }
+  DWORD mode = PIPE_NOWAIT;
+  if (!SetNamedPipeHandleState(inWrite, &mode, nullptr, nullptr)) {
+    CloseHandle(inRead); CloseHandle(inWrite); CloseHandle(outRead); CloseHandle(outWrite);
+    log_(1, "base station helper pipe cannot be made non-blocking");
+    return false;
+  }
   SetHandleInformation(inWrite, HANDLE_FLAG_INHERIT, 0);
   SetHandleInformation(outRead, HANDLE_FLAG_INHERIT, 0);
   // Only its own pipes and stderr are inherited (PROC_THREAD_ATTRIBUTE_HANDLE_LIST), not every inheritable
@@ -174,14 +187,17 @@ bool BaseStationService::Spawn() {
   if (!listed) log_(1, "base station helper not started: its inherited handles couldn't be limited");
   if (!ok) { CloseHandle(inWrite); CloseHandle(outRead); return false; }
   CloseHandle(pi.hThread);
-  if (process_) CloseHandle(process_);
-  process_ = pi.hProcess;
+  CloseHandle(pi.hProcess);
   in_ = inWrite;
   out_ = outRead;
 #else
   int inPipe[2], outPipe[2];
   if (pipe2(inPipe, O_CLOEXEC) != 0) return false;
   if (pipe2(outPipe, O_CLOEXEC) != 0) { close(inPipe[0]); close(inPipe[1]); return false; }
+  if (fcntl(inPipe[1], F_SETFL, O_NONBLOCK) < 0 || fcntl(outPipe[0], F_SETFL, O_NONBLOCK) < 0) {
+    close(inPipe[0]); close(inPipe[1]); close(outPipe[0]); close(outPipe[1]);
+    return false;
+  }
   posix_spawn_file_actions_t files;
   posix_spawn_file_actions_init(&files);
   posix_spawn_file_actions_adddup2(&files, inPipe[0], 0);
@@ -199,38 +215,75 @@ bool BaseStationService::Spawn() {
   close(inPipe[0]);
   close(outPipe[1]);
   if (!ok) { close(inPipe[1]); close(outPipe[0]); return false; }
-  // A write to a helper that died mustn't kill the host with SIGPIPE.
-  signal(SIGPIPE, SIG_IGN);
   pid_ = pid;
   in_ = inPipe[1];
   out_ = outPipe[0];
 #endif
-  running_ = true;
-  reader_ = std::thread([this] { ReadLoop(); });
   return true;
 }
 
-void BaseStationService::ReadLoop() {
-#ifdef _WIN32
-  // its own Win32 handle, for a cancel of a read that hangs (std::thread's isn't one under MinGW)
-  HANDLE self = nullptr;
-  DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &self, 0, FALSE, DUPLICATE_SAME_ACCESS);
-  readerThread_ = self;
+// One owner for both pipe ends. Never wait for the helper with the queue lock held.
+// A partial write is a prefix of the current JSON line, never the next command.
+void BaseStationService::PipeLoop() {
+#ifndef _WIN32
+  sigset_t blocked;
+  sigemptyset(&blocked);
+  sigaddset(&blocked, SIGPIPE);
+  pthread_sigmask(SIG_BLOCK, &blocked, nullptr);
 #endif
-  std::string buffer;
+  std::string buffer, line, error;
+  size_t sent = 0;
+  Clock::time_point writeDeadline;
   char chunk[4096];
-  while (true) {
+  for (;;) {
+    if (stopped_ && Clock::now() >= deadline_) {
+      if (!line.empty()) error = "base station command timed out at shutdown";
+      break;
+    }
+    if (line.empty()) {
+      std::lock_guard l(mutex_);
+      if (!commands_.empty()) {
+        line = std::move(commands_.front());
+        commands_.pop_front();
+        sent = 0;
+        writeDeadline = Clock::now() + 2s;
+      }
+    }
+    bool progress = false;
+    if (!line.empty()) {
+      if (Clock::now() >= writeDeadline) { error = "base station command write timed out"; break; }
 #ifdef _WIN32
-    DWORD n = 0;
-    if (!ReadFile(out_, chunk, sizeof chunk, &n, nullptr) || n == 0) break;
+      DWORD written = 0;
+      if (!WriteFile(in_, line.data() + sent, DWORD(line.size() - sent), &written, nullptr)) {
+        error = "base station pipe write failed (" + std::to_string(GetLastError()) + ")";
+        break;
+      }
 #else
-    pollfd p{out_, POLLIN, 0};
-    const int ready = poll(&p, 1, 200);
-    if (quit_) break;
-    if (ready <= 0) continue;
-    const ssize_t n = read(out_, chunk, sizeof chunk);
-    if (n <= 0) break;
+      ssize_t written = write(in_, line.data() + sent, line.size() - sent);
+      if (written < 0) {
+        if (errno != EAGAIN && errno != EINTR) { error = "base station pipe write failed"; break; }
+        written = 0;
+      }
 #endif
+      sent += size_t(written);
+      progress = written != 0;
+      if (sent == line.size()) line.clear();
+    }
+#ifdef _WIN32
+    DWORD available = 0, n = 0;
+    if (!PeekNamedPipe(out_, nullptr, 0, nullptr, &available, nullptr)) break;
+    if (available && (!ReadFile(out_, chunk, sizeof chunk, &n, nullptr) || n == 0)) break;
+#else
+    ssize_t n = read(out_, chunk, sizeof chunk);
+    if (!n || (n < 0 && errno != EAGAIN && errno != EINTR)) break;
+#endif
+    if (n <= 0) {
+      if (!progress) {
+        std::unique_lock l(mutex_);
+        wake_.wait_for(l, 10ms, [&] { return line.empty() && !commands_.empty(); });
+      }
+      continue;
+    }
     buffer.append(chunk, size_t(n));
     for (size_t nl; (nl = buffer.find('\n')) != std::string::npos;) {
       const std::string line = buffer.substr(0, nl);
@@ -241,6 +294,7 @@ void BaseStationService::ReadLoop() {
       if (type == "status") {
         std::lock_guard l(mutex_);
         status_ = j;
+        commandError_.clear();
         if (j.value("adapter", false)) backoff_ = 5;   // a helper that got this far isn't crash-looping
       } else if (type == "log") {
         const std::string level = j.value("level", std::string("info"));
@@ -248,34 +302,30 @@ void BaseStationService::ReadLoop() {
       }
     }
   }
-  Closed();
+  if (!line.empty() && error.empty()) error = "base station helper closed during a command";
+  if (sent && !line.empty()) error = "incomplete base station command after " + std::to_string(sent) + " bytes: " + error;
+  Closed(error);
 }
 
-void BaseStationService::Closed() {
-  bool died = false;
+void BaseStationService::Closed(const std::string& error) {
+#ifdef _WIN32
+  CloseHandle(out_);
+  CloseHandle(in_);
+#else
+  close(out_);
+  close(in_);
+#endif
+  std::string failure = error;
   {
     std::lock_guard l(mutex_);
-#ifdef _WIN32
-    if (readerThread_) { CloseHandle(readerThread_); readerThread_ = nullptr; }
-    if (out_) { CloseHandle(out_); out_ = nullptr; }
-    if (in_) { CloseHandle(in_); in_ = nullptr; }
-    DWORD code = 0;
-    if (process_ && GetExitCodeProcess(process_, &code)) died = code != 0 && code != STILL_ACTIVE;
-#else
-    if (out_ >= 0) { close(out_); out_ = -1; }
-    if (in_ >= 0) { close(in_); in_ = -1; }
-    int status = 0;
-    // Stopping: the helper still has the stations to turn off; it isn't waited for.
-    if (pid_ > 0 && waitpid(pid_, &status, stopped_ ? WNOHANG : 0) == pid_) died = !WIFEXITED(status) || WEXITSTATUS(status) != 0;
-    pid_ = 0;
-#endif
+    if (failure.empty() && !commands_.empty()) failure = "base station helper closed with pending commands";
+    commands_.clear();  // never replay power/channel changes on a replacement helper
+    if (!failure.empty()) commandError_ = failure;
     status_["error"] = stopped_ ? "" : "Base station helper stopped; starting it again";
+    running_ = false;
   }
-  running_ = false;
-  if (!stopped_) {
-    ++deaths_;
-    log_(died ? 2 : 1, std::string("base station helper ") + (died ? "crashed" : "exited") + "; started again in a while");
-  }
+  if (!failure.empty()) log_(2, failure);
+  else if (!stopped_) log_(1, "base station helper exited; started again in a while");
 }
 
 }  // namespace lh::openvr

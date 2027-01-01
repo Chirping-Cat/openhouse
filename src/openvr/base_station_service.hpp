@@ -6,7 +6,9 @@
 #pragma once
 
 #include <atomic>
-#include <cstdint>
+#include <chrono>
+#include <condition_variable>
+#include <deque>
 #include <functional>
 #include <mutex>
 #include <string>
@@ -24,10 +26,10 @@ class BaseStationService {
 
   // Starts the helper when it isn't running (again after a back-off when it died); call it often.
   void Tick(double now);
-  // A line to the helper (dropped while it isn't running; the config is sent again when it starts).
-  void Send(const nlohmann::json& j);
+  // Success means queued, not confirmation from a station. Later errors are in Status().
+  bool Send(const nlohmann::json& j, std::string* error);
   // The config sent on every (re)start; also sent now.
-  void SetConfig(const nlohmann::json& config);
+  bool SetConfig(const nlohmann::json& config);
   // The helper's last status, with "running" (false: not started, or gone).
   nlohmann::json Status() const;
   // Hands the exit to the helper (with the room's stations to put in `state`, "" none) and lets it go: it
@@ -36,23 +38,23 @@ class BaseStationService {
 
  private:
   bool Spawn();
-  void ReadLoop();
-  void Closed();
+  void PipeLoop();
+  void Closed(const std::string& error);
 
   LogFn log_;
   mutable std::mutex mutex_;
   nlohmann::json status_ = nlohmann::json::object();
-  nlohmann::json config_ = nlohmann::json::object();
-  std::atomic<bool> running_{false}, quit_{false};
-  bool stopped_ = false, missingLogged_ = false;
+  std::string config_, commandError_;
+  std::deque<std::string> commands_;
+  std::condition_variable wake_;
+  std::chrono::steady_clock::time_point deadline_;
+  std::atomic<bool> running_{false}, stopped_{false};
+  bool missingLogged_ = false;
   double nextStart_ = 0, backoff_ = 5;
-  int deaths_ = 0;
-  std::thread reader_;
+  std::thread worker_;
 #ifdef _WIN32
   void* in_ = nullptr;    // HANDLE: its stdin (we write)
   void* out_ = nullptr;   // HANDLE: its stdout (we read)
-  void* process_ = nullptr;
-  void* readerThread_ = nullptr;   // HANDLE: the reader's, to cancel a read
 #else
   int in_ = -1, out_ = -1;
   int pid_ = 0;
