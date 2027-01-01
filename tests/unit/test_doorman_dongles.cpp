@@ -3344,9 +3344,9 @@ TEST_F(Doorman, ACrashRecordIsLoggedOnOpen) {
 }
 
 // A device sending IMU but no light while another on the dongle sees it: made to rejoin after 15 s,
-// light mode commands sent to it every few seconds notwithstanding; still dark 30 s after that, the
-// dongle is restarted, once for that device.
-TEST_F(Doorman, ADeviceDarkWhileOthersSeeLightRejoinsThenRestartsTheDongleOnce) {
+// light mode commands sent to it every few seconds notwithstanding, and again once a minute while it stays
+// dark. Only that device: the dongle is never restarted, and the one with light keeps its link.
+TEST_F(Doorman, ADeviceDarkWhileOthersSeeLightRejoinsAloneAndNeverRestartsTheDongle) {
   Plug("A", L"TESTA");
   Step();
   Connect("A", 0, kA1, 0b11);
@@ -3380,15 +3380,11 @@ TEST_F(Doorman, ADeviceDarkWhileOthersSeeLightRejoinsThenRestartsTheDongleOnce) 
   run(t0 + 16);
   EXPECT_EQ(Sent("A0", 0x33), 1u);
   EXPECT_EQ(sink.CountContaining("(" + Serial(kA1) + "): IMU but no light for 15 s"), 1u);
-  EXPECT_EQ(Sent("A0", 0x12), 0u);
-  run(t0 + 44);
-  EXPECT_EQ(Sent("A0", 0x12), 0u) << "restarted sooner than 30 s after the rejoin";
-  run(t0 + 47);
-  EXPECT_EQ(Sent("A0", 0x12), 1u);
-  EXPECT_EQ(sink.CountContaining("still no light 30 s after the rejoin"), 1u);
+  run(t0 + 74);
+  EXPECT_EQ(Sent("A0", 0x33), 1u) << "rejoined again within a minute";
   run(t0 + 200);
-  EXPECT_EQ(Sent("A0", 0x12), 1u) << "restarted again for the same device";
-  EXPECT_LE(Sent("A0", 0x33), 4u);   // at most a rejoin a minute
+  EXPECT_EQ(Sent("A0", 0x33), 4u) << "one rejoin a minute while dark";
+  EXPECT_EQ(Sent("A0", 0x12), 0u) << "restarted the dongle under the device with light";
   EXPECT_EQ(sink.CountContaining("(" + Serial(kA2) + "): IMU but no light"), 0u);
 }
 
