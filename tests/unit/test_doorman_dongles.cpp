@@ -39,6 +39,7 @@ struct Interface {
 };
 struct Handle {
   std::string path;
+  int closes = 0;
   std::deque<std::vector<uint8_t>> input;
   std::vector<std::vector<uint8_t>> written;
   bool gone = false, closed = false, writeFails = false, readFails = false;   // writeFails: only writes fail (interrupt OUT stuck)
@@ -145,6 +146,7 @@ hid_device* HID_API_CALL hid_open_path(const char* path) {
 }
 void HID_API_CALL hid_close(hid_device* d) {
   std::lock_guard lock(fake::m);
+  ++reinterpret_cast<fake::Handle*>(d)->closes;
   reinterpret_cast<fake::Handle*>(d)->closed = true;
 }
 int HID_API_CALL hid_set_nonblocking(hid_device*, int) { return 0; }
@@ -201,6 +203,18 @@ int HID_API_CALL hid_write(hid_device* d, const unsigned char* data, size_t n) {
 }
 
 namespace lh::usb {
+#ifdef _WIN32
+// Supply the list at link time just like the fake hidapi calls. Production ListHid uses
+// SetupDi on Windows, which would bypass hid_enumerate and see the host's real receivers.
+std::vector<HidEntry> ListHid(uint16_t vid) {
+  std::lock_guard lock(fake::m);
+  std::vector<HidEntry> list;
+  for (const auto& i : fake::plugged)
+    if (!vid || vid == i.vid) list.push_back({i.path, i.vid, i.pid, i.number, i.serial, i.firmware, {}, {}});
+  return list;
+}
+#endif
+
 struct UsbTransportTestAccess {
   static void Scan(UsbTransport& t) { t.ScanDoorman(); }
   static void Pump(UsbTransport& t, double now) { t.PumpDoorman(now); }
@@ -235,6 +249,22 @@ struct UsbTransportTestAccess {
   }
   static RawCaptureWriter& Capture(UsbTransport& t) { return t.capture_; }
   static constexpr int kOpenDeadlineMs = UsbTransport::kOpenDeadlineMs;
+  static void Enumerate(UsbTransport& t, int deadlineMs = 0, bool startup = true) {
+    if (startup) t.BeginOpens();
+    t.Enumerate(startup, ListHid(0x28de), deadlineMs);
+  }
+  static void TakeLate(UsbTransport& t) { t.TakeOpens(false); }
+  static void ProbeOnce(UsbTransport& t) {
+    t.BeginOpens();
+    t.probe_ = std::thread([&t] { Enumerate(t, kOpenDeadlineMs, false); });
+  }
+  static bool Finished(const UsbTransport& t) {
+    return t.opening_.size() == 1 && t.opening_.front().Done();
+  }
+  static std::weak_ptr<void> Session(UsbTransport& t) { return t.openSession_; }
+  static size_t Failed(const UsbTransport& t) { return t.failedPaths_.size(); }
+  static size_t Pending(const UsbTransport& t) { return t.pending_.size(); }
+  static uint16_t NextEndpoint(const UsbTransport& t) { return t.nextEp_; }
   // The first endpoint as a Watchman device that negotiates its radio protocol.
   static void WantVersion(UsbTransport& t) { t.open_.front().wantVersion = true; }
   static void Feed(UsbTransport& t, double now, const std::vector<uint8_t>& report) {
@@ -434,8 +464,7 @@ class Doorman : public testing::Test {
 };
 
 // Every interface of two dongles, interleaved and out of order.
-// The scans below go through the fake hid_enumerate on Windows too (the build there lists with
-// ListHid, which would see the real devices).
+// Exercise the hid_enumerate path for Doorman Dongles on Windows too.
 const bool kHidapiScan = (lh::usb::g_doormanHidapiScan = true);
 
 std::vector<fake::Interface> Interleaved() {
@@ -1622,14 +1651,185 @@ TEST_F(Doorman, AReopenedDongleIsNotDroppedForAnOldWriteFailure) {
   EXPECT_EQ(sink.CountContaining("last command 4.0 s ago"), 1u);
 }
 
+class UsbOpen : public Doorman {
+ protected:
+  void TearDown() override {
+    auto session = transport ? Access::Session(*transport) : std::weak_ptr<void>{};
+    fake::Release();
+    fake::ReleaseFeatures();
+    if (transport) transport->Stop();
+    EXPECT_TRUE(WaitFor([&] { return session.expired(); }));
+    Doorman::TearDown();
+  }
+  void BlockOpen() {
+    std::lock_guard lock(fake::m);
+    fake::plugged.push_back({"W0", L"WATCHMAN", 0, 0, 0x28de, 0x2101});
+    fake::Hang("W0");
+  }
+  bool OpenBlocked() {
+    std::lock_guard lock(fake::m);
+    return fake::hanging == 1;
+  }
+  void BlockQuery() {
+    std::lock_guard lock(fake::m);
+    fake::plugged.push_back({"W0", L"WATCHMAN", 0, 0, 0x28de, 0x2101});
+    fake::hangFeatures.insert("W0");
+  }
+  bool QueryBlocked() {
+    std::lock_guard lock(fake::m);
+    return fake::featureHanging == 1;
+  }
+  bool ClosedOnce() {
+    std::lock_guard lock(fake::m);
+    return fake::handles.size() == 1 && fake::handles.front()->closes == 1;
+  }
+};
+
+TEST_F(UsbOpen, LateHandleClosesAfterRepeatedStop) {
+  BlockQuery();
+  Access::Enumerate(*transport);
+  ASSERT_TRUE(WaitFor([&] { return QueryBlocked(); }));
+  const auto session = Access::Session(*transport);
+  const double start = Now();
+  transport->Stop();
+  transport->Stop();
+  EXPECT_LT(Now() - start, 2.0);
+  EXPECT_TRUE(QueryBlocked());
+  fake::ReleaseFeatures();
+  EXPECT_TRUE(WaitFor([&] { return session.expired(); }));
+  EXPECT_TRUE(transport->Receivers().empty());
+  EXPECT_EQ(sink.CountContaining("device info"), 0u);
+  Access::TakeLate(*transport);
+  EXPECT_TRUE(ClosedOnce());
+}
+
+TEST_F(UsbOpen, StopInterruptsProbeWaitingForTheWholeBatch) {
+  BlockQuery();
+  Access::ProbeOnce(*transport);
+  ASSERT_TRUE(WaitFor([&] { return QueryBlocked(); }));
+  const auto session = Access::Session(*transport);
+  const double start = Now();
+  transport->Stop();
+  EXPECT_LT(Now() - start, 2.0);  // still inside the normal five-second scan budget
+  EXPECT_TRUE(QueryBlocked());
+  fake::ReleaseFeatures();
+  EXPECT_TRUE(WaitFor([&] { return session.expired(); }));
+  EXPECT_TRUE(ClosedOnce());
+}
+
+TEST_F(UsbOpen, SuccessfulOpenOutlivesTransport) {
+  BlockOpen();
+  Access::Enumerate(*transport);
+  ASSERT_TRUE(WaitFor([&] { return OpenBlocked(); }));
+  const auto session = Access::Session(*transport);
+  transport.reset();
+  EXPECT_TRUE(OpenBlocked());
+  fake::Release();
+  ASSERT_TRUE(WaitFor([&] { return session.expired(); }));
+  EXPECT_TRUE(ClosedOnce());
+  EXPECT_EQ(sink.CountContaining("device info"), 0u);
+}
+
+TEST_F(UsbOpen, FailedOpenCannotPoisonRestart) {
+  BlockOpen();
+  Access::Enumerate(*transport);
+  ASSERT_TRUE(WaitFor([&] { return OpenBlocked(); }));
+  const auto old = Access::Session(*transport);
+  transport->Stop();
+  fake::Unplug("W0");
+  Access::Enumerate(*transport);
+  fake::Release();
+  ASSERT_TRUE(WaitFor([&] { return old.expired(); }));
+  EXPECT_EQ(Access::Failed(*transport), 0u);
+  EXPECT_EQ(sink.CountContaining("cannot open"), 0u);
+  EXPECT_EQ(HandlesOf("W0"), 0u);
+}
+
+TEST_F(UsbOpen, OldQueryCannotPublishIntoRestartEvenOnTheSamePath) {
+  BlockQuery();
+  Access::Enumerate(*transport);
+  ASSERT_TRUE(WaitFor([&] { return QueryBlocked(); }));
+  const auto old = Access::Session(*transport);
+  transport->Stop();
+  {
+    std::lock_guard lock(fake::m);
+    fake::plugged.front() = {"W0", L"BUTTONS", 2, 0, 0x28de, 0x2300};
+  }
+  Access::Enumerate(*transport, 1500);
+  EXPECT_EQ(Access::NextEndpoint(*transport), 1);
+  fake::ReleaseFeatures();
+  ASSERT_TRUE(WaitFor([&] { return old.expired(); }));
+  Access::TakeLate(*transport);
+  EXPECT_TRUE(transport->Receivers().empty());
+  EXPECT_EQ(Access::Pending(*transport), 0u);
+  EXPECT_EQ(Access::NextEndpoint(*transport), 1);
+  EXPECT_EQ(sink.CountContaining("WATCHMAN pid"), 0u);
+  transport->Stop();
+  std::lock_guard lock(fake::m);
+  ASSERT_EQ(fake::handles.size(), 2u);
+  for (const auto& h : fake::handles) EXPECT_EQ(h->closes, 1);
+}
+
+TEST_F(UsbOpen, StopClosesACompletedButUnclaimedHandle) {
+  BlockOpen();
+  Access::Enumerate(*transport);
+  ASSERT_TRUE(WaitFor([&] { return OpenBlocked(); }));
+  fake::Release();
+  ASSERT_TRUE(WaitFor([&] { return Access::Finished(*transport); }));
+  EXPECT_TRUE(transport->Receivers().empty());
+  transport->Stop();
+  EXPECT_TRUE(ClosedOnce());
+  EXPECT_TRUE(transport->Receivers().empty());
+}
+
+TEST_F(UsbOpen, LateSuccessStaysReservedUntilAdoptionAndCanReplug) {
+  BlockQuery();
+  Access::Enumerate(*transport);
+  ASSERT_TRUE(WaitFor([&] { return QueryBlocked(); }));
+  Access::Enumerate(*transport, 0, false);
+  fake::ReleaseFeatures();
+  ASSERT_TRUE(WaitFor([&] { return Access::Finished(*transport); }));
+  // Scan while the result is ready but the probe has yet to claim the handle.
+  Access::Enumerate(*transport, 1500, false);
+  Access::Enumerate(*transport, 1500, false);
+  ASSERT_EQ(transport->Receivers().size(), 1u);
+  EXPECT_EQ(HandlesOf("W0"), 1u);
+  EXPECT_EQ(sink.CountContaining("answering now (W0)"), 1u);
+  fake::Unplug("W0");
+  Access::Enumerate(*transport, 0, false);
+  EXPECT_TRUE(transport->Receivers().empty());
+  EXPECT_TRUE(ClosedOnce());
+  fake::plugged.push_back({"W0", L"WATCHMAN", 0, 0, 0x28de, 0x2101});
+  Access::Enumerate(*transport, 1500, false);
+  EXPECT_EQ(transport->Receivers().size(), 1u);
+  transport->Stop();
+  std::lock_guard lock(fake::m);
+  ASSERT_EQ(fake::handles.size(), 2u);
+  for (const auto& h : fake::handles) EXPECT_EQ(h->closes, 1);
+}
+
+TEST_F(UsbOpen, LateFailureReleasesThePathForRetry) {
+  BlockOpen();
+  Access::Enumerate(*transport);
+  ASSERT_TRUE(WaitFor([&] { return OpenBlocked(); }));
+  fake::Unplug("W0");
+  fake::Release();
+  ASSERT_TRUE(WaitFor([&] { return Access::Finished(*transport); }));
+  Access::TakeLate(*transport);
+  EXPECT_EQ(Access::Failed(*transport), 1u);
+  fake::plugged.push_back({"W0", L"BUTTONS", 2, 0, 0x28de, 0x2300});
+  Access::Enumerate(*transport, 1500, false);
+  EXPECT_EQ(Access::Failed(*transport), 0u);
+  EXPECT_EQ(Access::Pending(*transport), 1u);
+  transport->Stop();
+  EXPECT_TRUE(ClosedOnce());
+}
+
 // A Watchman dongle that stopped answering (#149's case: two processes' device-info requests at
 // once wedged it, and every HID call on it then waited): starting must not wait for it, or
 // SteamVR aborts the driver while it loads. The others are set up right away, it's not opened a
 // second time while it's stuck, and once it answers it's taken like a dongle plugged in later.
 TEST_F(Doorman, AWedgedWatchmanDongleDoesNotHoldUpStarting) {
-#ifdef _WIN32
-  GTEST_SKIP() << "Windows lists Valve devices with SetupDi (hid_list.cpp), not through the fake hidapi";
-#endif
   const double kDeadline = Access::kOpenDeadlineMs;
   fake::plugged.push_back({"WOK0", L"WOKDONGLE", 0, 0, 0x28de, 0x2101});
   fake::plugged.push_back({"WHUNG0", L"WHUNGDONGLE", 0, 0, 0x28de, 0x2101});
@@ -1678,23 +1878,27 @@ TEST_F(Doorman, AWedgedWatchmanDongleDoesNotHoldUpStarting) {
 // One still stuck when the transport stops: Stop doesn't wait forever, and what it opens after is
 // closed.
 TEST_F(Doorman, AWedgedWatchmanDongleDoesNotHoldUpStopping) {
-#ifdef _WIN32
-  GTEST_SKIP() << "Windows lists Valve devices with SetupDi (hid_list.cpp), not through the fake hidapi";
-#endif
   fake::plugged.push_back({"WHUNG0", L"WHUNGDONGLE", 0, 0, 0x28de, 0x2101});
   {
     std::lock_guard lock(fake::m);
     fake::hangFeatures.insert("WHUNG");
   }
   ASSERT_TRUE(transport->Start());
+  const auto old = Access::Session(*transport);
   const auto start = std::chrono::steady_clock::now();
   transport->Stop();
   const double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
   EXPECT_LT(took, 6.0);
+  fake::Unplug("WHUNG");
+  ASSERT_TRUE(transport->Start());
   fake::ReleaseFeatures();
-  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  EXPECT_TRUE(WaitFor([&] { return old.expired(); }));
+  EXPECT_TRUE(transport->Receivers().empty());
+  transport->Stop();
   std::lock_guard lock(fake::m);
   EXPECT_EQ(fake::featureHanging, 0);
+  ASSERT_EQ(fake::handles.size(), 1u);
+  EXPECT_EQ(fake::handles.front()->closes, 1);
 }
 
 namespace {

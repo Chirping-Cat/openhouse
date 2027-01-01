@@ -8,6 +8,7 @@
 #include "device_config.hpp"
 #include "haptics.hpp"
 #include "platform/platform.hpp"
+#include "platform/retire_thread.hpp"
 
 #include <hidapi/hidapi.h>
 
@@ -25,18 +26,26 @@
 
 namespace lh::usb {
 
-// A message for the sink (the session: its event log, the driver's log, the viewer).
-void UsbTransport::Log(LogLevel level, const char* format, ...) {
+namespace {
+std::string FormatLog(const char* format, va_list args) {
   // Any length: an eight-slot link line runs past 512 characters (slot 7 was cut off).
-  va_list args, again;
-  va_start(args, format);
+  va_list again;
   va_copy(again, args);
   const int n = std::vsnprintf(nullptr, 0, format, args);
-  va_end(args);
   std::string line(size_t(std::max(n, 0)), '\0');
   if (n > 0) std::vsnprintf(line.data(), line.size() + 1, format, again);
   va_end(again);
   while (!line.empty() && line.back() == '\n') line.pop_back();
+  return line;
+}
+}  // namespace
+
+// A message for the sink (the session: its event log, the driver's log, the viewer).
+void UsbTransport::Log(LogLevel level, const char* format, ...) {
+  va_list args;
+  va_start(args, format);
+  auto line = FormatLog(format, args);
+  va_end(args);
   // Through the decoding thread: the sink takes the session's lock, which tracking holds while it
   // works, and the reader must never wait on it. Lines stay in order with the data around them.
   decoder_.Call([level, line = std::move(line)](IInputSink* sink) { sink->OnTransportLog(level, line); });
@@ -182,9 +191,9 @@ std::string UsbTransport::LoadSteamConfig(const std::string& dir, const std::str
   return ss.str();
 }
 
-bool UsbTransport::FetchRangeModes(hid_device_* dev, int8_t& gyro, int8_t& accel) {
+bool UsbTransport::FetchRangeModes(hid_device_* dev, int8_t& gyro, int8_t& accel, std::stop_token stop) {
   // 0x3ce260: feature report 0x01 -> [id][gyroRange][accelRange]
-  for (int attempt = 0; attempt < 100; ++attempt) {
+  for (int attempt = 0; attempt < 100 && !stop.stop_requested(); ++attempt) {
     unsigned char buf[65] = {0x01};
     const int n = hid_get_feature_report(dev, buf, sizeof buf);
     if (n >= 3 && buf[0] == 0x01 && buf[1] < 4 && buf[2] < 4) {
@@ -241,18 +250,18 @@ void UsbTransport::RunDeviceChecks() {
   }
 }
 
-bool UsbTransport::QueryDeviceInfo(hid_device_* dev, DeviceInfo* info, int attempts) {
+bool UsbTransport::QueryDeviceInfo(hid_device_* dev, DeviceInfo* info, int attempts, std::stop_token stop) {
   // 0x3dd8a0: feature 0xff [0x83] then read back a TLV list of 5-byte entries
   // {u8 type; u32 value}; type 2 bit 3 = wireless protocol versioning supported.
   unsigned char req[64] = {0xff, 0x83};
   unsigned char buf[64];
   int n = -1;
-  for (int attempt = 0; attempt < attempts; attempt++) {
+  for (int attempt = 0; attempt < attempts && !stop.stop_requested(); attempt++) {
     if (hid_send_feature_report(dev, req, sizeof req) < 0) {
       std::this_thread::sleep_for(std::chrono::milliseconds(5));
       continue;
     }
-    for (int k = 0; k < 10; k++) {
+    for (int k = 0; k < 10 && !stop.stop_requested(); k++) {
       std::memset(buf, 0, sizeof buf);
       buf[0] = 0xff;
       n = hid_get_feature_report(dev, buf, sizeof buf);
@@ -278,42 +287,88 @@ bool UsbTransport::RequestProtocolVersion(hid_device_* dev, int version) {
   return hid_send_feature_report(dev, req, sizeof req) >= 0;
 }
 
-UsbTransport::OpenResult UsbTransport::OpenEndpoint(const HidEntry& entry, Open* out) {
-  const HidEntry* d = &entry;
-  // One open at a time: hidapi's hid_open_path resets and sets a process-wide error string,
-  // which parallel opens would free twice. The config read after it stays parallel.
-  static std::mutex openMutex;
-  hid_device* h = nullptr;
+// An OS call can outlive even the driver instance. Share only the settings and config cache
+// for this run. In particular, don't copy the sink or the callbacks from UsbTransportOptions.
+struct UsbTransport::OpenSession {
+  explicit OpenSession(const UsbTransportOptions& opts)
+      : configDir(opts.steamLighthouseConfigDir), fetchConfig(opts.fetchConfigIfMissing), saveConfig(opts.saveSteamConfig) {}
+  const std::string configDir;
+  const bool fetchConfig, saveConfig;
+  std::stop_source stop;
+  std::mutex mutex;
+  std::condition_variable_any changed;
+  std::map<std::string, std::string> configs;  // serial -> JSON, reused on reconnect
+};
+
+struct UsbTransport::OpenTask {
+  explicit OpenTask(std::shared_ptr<OpenSession> run, HidEntry device = {})
+      : session(std::move(run)), stop(session->stop.get_token()), entry(std::move(device)) {}
+  std::shared_ptr<OpenSession> session;
+  std::stop_token stop;
+  const HidEntry entry;
+  // Until taken by the probe or startup thread the task owns the handle, even after Stop.
+  std::unique_ptr<hid_device, decltype(&hid_close)> handle{nullptr, hid_close};
+  Open endpoint;
+  OpenResult result = OpenResult::Failed;
+  bool done = false;  // under session->mutex
+  std::vector<std::pair<LogLevel, std::string>> logs;
+
+  OpenResult OpenEndpoint();
+  void CompleteSetup(Open& o, bool supportsVersioning);
+#if defined(__GNUC__) || defined(__clang__)
+  __attribute__((format(printf, 3, 4)))
+#endif
+  void Log(LogLevel level, const char* format, ...) {
+    va_list args;
+    va_start(args, format);
+    logs.emplace_back(level, FormatLog(format, args));
+    va_end(args);
+  }
+  void FlushLogs(UsbTransport& transport) {
+    for (const auto& [level, line] : logs) transport.Log(level, "%s", line.c_str());
+  }
+};
+
+bool UsbTransport::Opening::Done() const {
+  std::lock_guard lock(task->session->mutex);
+  return task->done;
+}
+
+void UsbTransport::BeginOpens() {
+  openSession_ = std::make_shared<OpenSession>(opts_);
+  nextEp_ = 0;
+  stop_ = false;
+}
+
+UsbTransport::OpenResult UsbTransport::OpenTask::OpenEndpoint() {
+  Open& o = endpoint;
+  o.path = entry.path;
+  o.info.serial = Narrow(entry.serial.c_str());
+  // hid_open_path replaces a process-wide error string. Serialise just the open, and let
+  // cancelled attempts leave the queue even if the call ahead of them never returns.
+  static std::timed_mutex openMutex;
   {
-    std::lock_guard openLock(openMutex);
-    h = hid_open_path(d->path.c_str());
+    std::unique_lock lock(openMutex, std::defer_lock);
+    while (!lock.try_lock_for(std::chrono::milliseconds(50)))
+      if (stop.stop_requested()) return OpenResult::Failed;
+    if (stop.stop_requested()) return OpenResult::Failed;
+    handle.reset(hid_open_path(entry.path.c_str()));
   }
-  if (!h) {
-    std::lock_guard lock(pathsMutex_);
-    if (failedPaths_.insert(d->path).second) Log(LogLevel::Warn, "cannot open %s\n", d->path.c_str());
-    return OpenResult::Failed;
-  }
-  {
-    std::lock_guard lock(pathsMutex_);
-    failedPaths_.erase(d->path);
-  }
-  hid_set_nonblocking(h, 1);
+  if (!handle || stop.stop_requested()) return OpenResult::Failed;
+  o.dev = handle.get();
+  hid_set_nonblocking(o.dev, 1);
   EndpointKind kind{};
-  Classify(d->pid, d->iface, kind);
-  Open& o = *out;
-  o = Open{};
-  o.dev = h;
-  o.path = d->path;
-  o.port = d->port;
-  o.info.vid = d->vid;
-  o.info.pid = d->pid;
-  o.info.iface = uint8_t(d->iface);
+  Classify(entry.pid, entry.iface, kind);
+  o.port = entry.port;
+  o.info.vid = entry.vid;
+  o.info.pid = entry.pid;
+  o.info.iface = uint8_t(entry.iface);
   o.info.kind = kind;
-  o.info.serial = Narrow(d->serial.c_str());
   const double t0 = HostNow();
   DeviceInfo di;
   // Short query: a receiver without a device keeps answering "nothing yet".
-  const bool haveInfo = kind == EndpointKind::Wireless && QueryDeviceInfo(h, &di, 1);
+  const bool haveInfo = kind == EndpointKind::Wireless && QueryDeviceInfo(o.dev, &di, 1, stop);
+  if (stop.stop_requested()) return OpenResult::Failed;
   Log(LogLevel::Debug, "%s pid %04x iface %d: device info %s serial %08X in %.0f ms\n", o.info.serial.c_str(), o.info.pid,
             o.info.iface, haveInfo ? "ok" : "failed", di.serial, (HostNow() - t0) * 1000);
   if (kind == EndpointKind::Wireless && (!haveInfo || di.serial == 0)) {
@@ -321,16 +376,13 @@ UsbTransport::OpenResult UsbTransport::OpenEndpoint(const HidEntry& entry, Open*
     // only time out (~1.5 s each). The probe thread picks the device up later,
     // like the stock driver's "Connected to receiver".
     o.receiver = o.info.serial;
-    SetReceiver(o, "");
     return OpenResult::Idle;
   }
-  o.info.ep = nextEp_++;
   if (haveInfo && di.serial != 0) {
     char sn[16];
     snprintf(sn, sizeof sn, "LHR-%08X", di.serial);
     o.receiver = o.info.serial;
     o.info.serial = sn;  // device id = tracked device serial, not the dongle's
-    SetReceiver(o, sn);
   }
   CompleteSetup(o, haveInfo && di.supportsVersioning);
   Log(LogLevel::Debug, "%s set up in %.0f ms\n", o.info.serial.c_str(), (HostNow() - t0) * 1000);
@@ -340,109 +392,54 @@ UsbTransport::OpenResult UsbTransport::OpenEndpoint(const HidEntry& entry, Open*
 void UsbTransport::Enumerate(bool startup) {
   static const bool ohOnly = getenv("LH_DOORMAN_ONLY") != nullptr;  // only the Doorman Dongle (testing)
   if (ohOnly) return;
-  const std::vector<HidEntry> list = ListHid(kValveVid);
+  Enumerate(startup, ListHid(kValveVid), kOpenDeadlineMs);
+}
+
+void UsbTransport::Enumerate(bool startup, const std::vector<HidEntry>& list, int deadlineMs) {
   std::set<std::string> present;
-  std::vector<HidEntry> fresh;
+  const size_t first = opening_.size();
   for (const HidEntry& d : list) {
     if (stop_) break;
     EndpointKind kind;
     if (!Classify(d.pid, d.iface, kind)) continue;
     present.insert(d.path);
-    std::lock_guard lock(pathsMutex_);
-    if (!paths_.count(d.path) && !busyPaths_.count(d.path)) fresh.push_back(d);
-  }
-  // Opened in parallel: each reads its device's config (~0.4 s, wireless ~0.5 s), and a
-  // host only accepts devices for a few seconds after Init (Monado: 3 s). Each on its own
-  // thread, waited for up to the deadline; the state is shared, so a thread still stuck on its
-  // device when this returns finishes into lateOpens_ instead.
-  struct Batch {
-    std::mutex m;
-    std::condition_variable cv;
-    std::vector<Open> opened;
-    std::vector<OpenResult> results;
-    std::vector<char> done, late;
-    size_t remaining = 0;
-  };
-  auto batch = std::make_shared<Batch>();
-  batch->opened.resize(fresh.size());
-  batch->results.assign(fresh.size(), OpenResult::Failed);
-  batch->done.assign(fresh.size(), 0);
-  batch->late.assign(fresh.size(), 0);
-  batch->remaining = fresh.size();
-  for (size_t i = 0; i < fresh.size(); ++i) {
-    ++openWorkers_;
-    std::thread([this, batch, entry = fresh[i], i] {
-      Open o;
-      const OpenResult result = OpenEndpoint(entry, &o);
-      bool late = false;
-      {
-        std::lock_guard lock(batch->m);
-        batch->opened[i] = o;
-        batch->results[i] = result;
-        batch->done[i] = 1;
-        late = batch->late[i];
-        --batch->remaining;
-      }
-      batch->cv.notify_all();
-      if (late) {
-        {
-          std::lock_guard lock(pathsMutex_);
-          busyPaths_.erase(entry.path);
-        }
-        if (result == OpenResult::Failed) {
-          Log(LogLevel::Info, "%s answered, but couldn't be opened; trying again\n", Narrow(entry.serial.c_str()).c_str());
-        } else {
-          std::lock_guard lock(pendingMutex_);
-          lateOpens_.emplace_back(o, result);
-        }
-      }
-      --openWorkers_;
-    }).detach();
-  }
-  std::vector<Open> opened(fresh.size());
-  std::vector<OpenResult> results(fresh.size(), OpenResult::Failed);
-  {
-    std::unique_lock lock(batch->m);
-    batch->cv.wait_for(lock, std::chrono::milliseconds(kOpenDeadlineMs), [&] { return batch->remaining == 0; });
-    for (size_t i = 0; i < fresh.size(); ++i) {
-      if (batch->done[i]) {
-        opened[i] = batch->opened[i];
-        results[i] = batch->results[i];
-        continue;
-      }
-      batch->late[i] = 1;   // its thread hands it over when it's done
-      {
-        std::lock_guard pathsLock(pathsMutex_);
-        busyPaths_.insert(fresh[i].path);
-      }
-      Log(LogLevel::Warn, "%s (%s) isn't answering; going on without it. If it stays that way, unplug it and plug it back in\n",
-          Narrow(fresh[i].serial.c_str()).c_str(), fresh[i].path.c_str());
-    }
-  }
-  // Every opened handle goes to a list Stop() closes, stopping or not.
-  for (size_t i = 0; i < fresh.size(); ++i) {
-    Open& o = opened[i];
-    const OpenResult result = results[i];
-    if (result == OpenResult::Failed) continue;
     {
+      // One reservation from launch through adoption. A rescan can't race a late completion.
       std::lock_guard lock(pathsMutex_);
-      paths_.insert(o.path);
+      if (!paths_.insert(d.path).second) continue;
     }
-    if (!startup) Log(LogLevel::Info, "%s: plugged in (%s)\n", o.info.serial.c_str(), o.path.c_str());
-    if (result == OpenResult::Idle) { idle_.push_back(o); continue; }
-    if (startup) {
-      capture_.WriteEndpoint(o.info);
-      decoder_.AddEndpoint(o.info);
-      if (o.wantVersion) RequestVersion(o);
-      if (o.info.kind == EndpointKind::Imu && o.receiver.empty()) doormanCarriers_.AddWired(o.info.serial);
-      open_.push_back(o);
-    } else {
-      std::lock_guard lock(pendingMutex_);
-      pending_.push_back(o);
-      havePending_ = true;
+    auto task = std::make_shared<OpenTask>(openSession_, d);
+    opening_.push_back({task, {}});
+    try {
+      opening_.back().worker = std::thread([task] {
+        task->result = task->OpenEndpoint();
+        {
+          std::lock_guard lock(task->session->mutex);
+          task->done = true;
+        }
+        task->session->changed.notify_all();
+      });
+    } catch (const std::system_error& error) {
+      opening_.pop_back();
+      {
+        std::lock_guard lock(pathsMutex_);
+        paths_.erase(d.path);
+      }
+      if (failedPaths_.insert(d.path).second)
+        Log(LogLevel::Warn, "cannot start open for %s: %s\n", d.path.c_str(), error.what());
     }
   }
-  if (startup) return;
+  // Each device reads its config in parallel. Only the new opens share this scan's budget.
+  if (opening_.size() > first) {
+    std::unique_lock lock(openSession_->mutex);
+    openSession_->changed.wait_for(lock, openSession_->stop.get_token(), std::chrono::milliseconds(deadlineMs), [&] {
+      for (size_t i = first; i < opening_.size(); ++i)
+        if (!opening_[i].task->done) return false;
+      return true;
+    });
+  }
+  TakeOpens(startup);
+  if (startup || stop_) return;
   // A receiver unplugged while it had no device: nothing reads it, so notice here.
   for (size_t i = 0; i < idle_.size();) {
     if (present.count(idle_[i].path)) { ++i; continue; }
@@ -457,30 +454,54 @@ void UsbTransport::Enumerate(bool startup) {
   }
 }
 
-void UsbTransport::TakeLateOpens() {
-  std::vector<std::pair<Open, OpenResult>> late;
-  {
-    std::lock_guard lock(pendingMutex_);
-    late.swap(lateOpens_);
-  }
-  for (auto& [o, result] : late) {
-    if (stop_) {
-      hid_close(o.dev);
+void UsbTransport::TakeOpens(bool startup) {
+  for (auto& opening : opening_) {
+    if (stop_) break;
+    auto& task = *opening.task;
+    if (!opening.Done()) {
+      if (!opening.late) {
+        opening.late = true;
+        Log(LogLevel::Warn, "%s (%s) isn't answering; going on without it. If it stays that way, unplug it and plug it back in\n",
+            Narrow(task.entry.serial.c_str()).c_str(), task.entry.path.c_str());
+      }
       continue;
     }
-    {
-      std::lock_guard lock(pathsMutex_);
-      paths_.insert(o.path);
+    opening.worker.join();
+    Open& o = task.endpoint;
+    if (task.result == OpenResult::Failed) {
+      {
+        std::lock_guard lock(pathsMutex_);
+        paths_.erase(o.path);
+      }
+      if (failedPaths_.insert(o.path).second) Log(LogLevel::Warn, "cannot open %s\n", o.path.c_str());
+      if (opening.late) Log(LogLevel::Info, "%s answered, but couldn't be opened; trying again\n", o.info.serial.c_str());
+      continue;
     }
-    Log(LogLevel::Info, "%s: answering now (%s)\n", o.info.serial.c_str(), o.path.c_str());
-    if (result == OpenResult::Idle) {
-      idle_.push_back(o);
+    failedPaths_.erase(o.path);
+    task.FlushLogs(*this);
+    if (opening.late) Log(LogLevel::Info, "%s: answering now (%s)\n", o.info.serial.c_str(), o.path.c_str());
+    else if (!startup) Log(LogLevel::Info, "%s: plugged in (%s)\n", o.info.serial.c_str(), o.path.c_str());
+    const bool idle = task.result == OpenResult::Idle;
+    if (o.info.kind == EndpointKind::Wireless) SetReceiver(o, idle ? "" : o.info.serial);
+    if (idle) {
+      idle_.push_back(std::move(o));
     } else {
-      std::lock_guard lock(pendingMutex_);
-      pending_.push_back(o);
-      havePending_ = true;
+      o.info.ep = nextEp_++;
+      if (startup) {
+        capture_.WriteEndpoint(o.info);
+        decoder_.AddEndpoint(o.info);
+        if (o.wantVersion) RequestVersion(o);
+        if (o.info.kind == EndpointKind::Imu && o.receiver.empty()) doormanCarriers_.AddWired(o.info.serial);
+        open_.push_back(std::move(o));
+      } else {
+        std::lock_guard lock(pendingMutex_);
+        pending_.push_back(std::move(o));
+        havePending_ = true;
+      }
     }
+    task.handle.release();  // now in a list that Stop closes
   }
+  std::erase_if(opening_, [](const Opening& o) { return !o.worker.joinable(); });
 }
 
 void UsbTransport::SetCapture(const std::string& path) {
@@ -513,8 +534,7 @@ bool UsbTransport::Start() {
     return false;
   }
   capture_.SetRecent(opts_.recentCapture ? 60 : 0, 6);  // 5-6 minutes
-  nextEp_ = 0;
-  stop_ = false;
+  BeginOpens();
   {
     // Steam's watchdog (this driver, loaded in Steam) may be mid-query on a dongle: two
     // processes' device-info requests at once wedge it, and the next HID read here then
@@ -523,14 +543,12 @@ bool UsbTransport::Start() {
     if (!lock.Acquire(std::chrono::seconds(3))) Log(LogLevel::Warn, "Steam's watchdog still busy with the dongles; going ahead\n");
     Enumerate(true);
   }
-  bool unopenable = false;
-  {
-    std::lock_guard lock(pathsMutex_);
-    unopenable = !failedPaths_.empty();
-  }
   // Interfaces that exist but can't be opened are held by someone else (SteamVR):
   // fail. With none plugged in at all, run and wait for one (hotplug).
-  if (open_.empty() && idle_.empty() && unopenable) return false;
+  if (open_.empty() && idle_.empty() && !failedPaths_.empty()) {
+    Stop();  // another attempt may still be blocked when the caller retries Start
+    return false;
+  }
   if (open_.empty() && idle_.empty()) Log(LogLevel::Info, "no Lighthouse receivers yet; waiting for one to be plugged in\n");
   thread_ = std::thread(&UsbTransport::Run, this);
   probe_ = std::thread(&UsbTransport::ProbeMain, this);
@@ -543,8 +561,8 @@ namespace {
 // Receivers relay the request over the radio, so early reads fail; stock retries
 // up to 100 times. Valid when the build timestamp at [1..4] and the id are
 // non-zero and the type is <= 11. Returns -1 otherwise.
-int ReadSensorType(hid_device* dev) {
-  for (int attempt = 0; attempt < 100; ++attempt) {
+int ReadSensorType(hid_device* dev, std::stop_token stop) {
+  for (int attempt = 0; attempt < 100 && !stop.stop_requested(); ++attempt) {
     unsigned char b[65] = {0x05};
     const int n = hid_get_feature_report(dev, b, sizeof b);
     if (n >= 45) {
@@ -568,49 +586,54 @@ void AddSensorType(std::string* json, int type) {
 }
 }  // namespace
 
-void UsbTransport::CompleteSetup(Open& o, bool supportsVersioning) {
+void UsbTransport::OpenTask::CompleteSetup(Open& o, bool supportsVersioning) {
+  if (stop.stop_requested()) return;
   if (o.info.kind == EndpointKind::Buttons) return;  // input only: no sensor type, ranges or config
   if (o.info.kind != EndpointKind::Optical) {
-    o.sensorType = ReadSensorType(o.dev);
-      Log(LogLevel::Debug, "%s: hardware sensor type %s\n", o.info.serial.c_str(),
-              o.sensorType < 0 ? "unavailable (inferring from sync widths)" : std::to_string(o.sensorType).c_str());
+    o.sensorType = ReadSensorType(o.dev, stop);
+    Log(LogLevel::Debug, "%s: hardware sensor type %s\n", o.info.serial.c_str(),
+        o.sensorType < 0 ? "unavailable (inferring from sync widths)" : std::to_string(o.sensorType).c_str());
   }
-  if (o.info.kind != EndpointKind::Optical && !FetchRangeModes(o.dev, o.info.gyroRange, o.info.accelRange))
+  if (o.info.kind != EndpointKind::Optical && !FetchRangeModes(o.dev, o.info.gyroRange, o.info.accelRange, stop))
     Log(LogLevel::Warn, "%s: unable to fetch gyro/accelerometer range modes\n", o.info.serial.c_str());
   // The device's own config, read once per session (as the stock driver: a config
   // rewritten with lighthouse_console takes effect on the next start); SteamVR's cached
   // copy only if the device can't be read. LH_PREFER_STEAM_CONFIG=1: the cache first.
   if (o.info.kind != EndpointKind::Optical) {
     {
-      std::lock_guard lock(configMutex_);
-      if (const auto it = sessionConfigs_.find(o.info.serial); it != sessionConfigs_.end()) o.info.configJson = it->second;
+      std::lock_guard lock(session->mutex);
+      if (const auto it = session->configs.find(o.info.serial); it != session->configs.end()) o.info.configJson = it->second;
     }
     static const bool cacheFirst = getenv("LH_PREFER_STEAM_CONFIG") != nullptr;
-    if (o.info.configJson.empty() && cacheFirst) o.info.configJson = LoadSteamConfig(opts_.steamLighthouseConfigDir, o.info.serial);
-    if (o.info.configJson.empty() && opts_.fetchConfigIfMissing) {
+    if (stop.stop_requested()) return;
+    if (o.info.configJson.empty() && cacheFirst) o.info.configJson = LoadSteamConfig(session->configDir, o.info.serial);
+    if (o.info.configJson.empty() && session->fetchConfig) {
       std::string error;
       const double t0 = HostNow();
-      if (ReadDeviceConfig([&](uint8_t* data, size_t size) { return hid_get_feature_report(o.dev, data, size); },
+      if (ReadDeviceConfig([&](uint8_t* data, size_t size) {
+                             return stop.stop_requested() ? -1 : hid_get_feature_report(o.dev, data, size);
+                           },
                            &o.info.configJson, &error)) {
+        if (stop.stop_requested()) return;
         Log(LogLevel::Info, "%s: read device config (%lu bytes) in %.0f ms\n", o.info.serial.c_str(), (unsigned long)o.info.configJson.size(),
                 (HostNow() - t0) * 1000);
         {
-          std::lock_guard lock(configMutex_);
-          sessionConfigs_[o.info.serial] = o.info.configJson;
+          std::lock_guard lock(session->mutex);
+          session->configs[o.info.serial] = o.info.configJson;
         }
         // SteamVR's cache follows the device, as the stock driver keeps it: the fallbacks above, the
         // Doorman attach and the watchdog read it.
-        if (opts_.saveSteamConfig) {
+        if (session->saveConfig) {
           bool warn = false;
           const std::string note = DescribeCachedConfig(
-              o.info.serial, KeepSteamConfig(opts_.steamLighthouseConfigDir, o.info.serial, o.info.configJson), &warn);
+              o.info.serial, KeepSteamConfig(session->configDir, o.info.serial, o.info.configJson), &warn);
           if (!note.empty()) Log(warn ? LogLevel::Warn : LogLevel::Info, "%s\n", note.c_str());
         }
       } else {
         Log(LogLevel::Warn, "%s: device config unavailable (%s); using SteamVR's cached copy\n", o.info.serial.c_str(), error.c_str());
       }
     }
-    if (o.info.configJson.empty()) o.info.configJson = LoadSteamConfig(opts_.steamLighthouseConfigDir, o.info.serial);
+    if (o.info.configJson.empty() && !stop.stop_requested()) o.info.configJson = LoadSteamConfig(session->configDir, o.info.serial);
   }
   if (o.sensorType >= 0 && !o.info.configJson.empty()) AddSensorType(&o.info.configJson, o.sensorType);
   o.wantVersion = supportsVersioning && (o.info.pid == 0x2101 || o.info.pid == 0x2102);
@@ -1061,7 +1084,6 @@ void UsbTransport::ProbeMain() {
   };
   while (!stop_) {
     ScanDoorman();   // Doorman Dongles: listed here, opened by the reader thread (also with LH_DOORMAN_ONLY)
-    TakeLateOpens();
     Enumerate(false);
     for (size_t i = 0; i < idle_.size() && !stop_;) {
       serve();
@@ -1076,7 +1098,9 @@ void UsbTransport::ProbeMain() {
       Log(LogLevel::Info, "%s: connected to receiver %s\n", sn, o.receiver.c_str());
       SetReceiver(o, sn);
       o.info.ep = nextEp_++;
-      CompleteSetup(o, di.supportsVersioning);
+      OpenTask setup(openSession_);
+      setup.CompleteSetup(o, di.supportsVersioning);
+      setup.FlushLogs(*this);
       {
         std::lock_guard lock(pendingMutex_);
         pending_.push_back(o);
@@ -1093,25 +1117,36 @@ void UsbTransport::ProbeMain() {
 
 void UsbTransport::Stop() {
   stop_ = true;
+  if (openSession_) openSession_->stop.request_stop();
   if (probe_.joinable()) probe_.join();
   if (thread_.joinable()) thread_.join();
   decoder_.Stop();   // what the reader queued is decoded; from here sink calls run inline
-  // Opens still stuck on a device: a while for them to give up (each HID call does, in the end).
-  for (int i = 0; i < 100 && openWorkers_ > 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(50));
-  if (openWorkers_ > 0) Log(LogLevel::Warn, "%d device(s) still not answering at shutdown\n", int(openWorkers_));
-  {
-    std::lock_guard lock(pendingMutex_);
-    for (auto& [o, result] : lateOpens_) hid_close(o.dev);
-    lateOpens_.clear();
+  // No more scans or adoptions. A worker in a blocking OS call retains only its own
+  // task and the old session. It closes its handle when the call eventually returns.
+  if (!opening_.empty()) {
+    // Give cancellable reads one short grace period, shared across all devices.
+    std::unique_lock lock(openSession_->mutex);
+    openSession_->changed.wait_for(lock, std::chrono::milliseconds(100), [&] {
+      return std::all_of(opening_.begin(), opening_.end(), [](const auto& o) { return o.task->done; });
+    });
   }
-  {
-    std::lock_guard lock(pathsMutex_);
-    busyPaths_.clear();
+  std::vector<std::thread> blocked;
+  for (auto& opening : opening_) {
+    if (opening.Done()) opening.worker.join();
+    else blocked.push_back(std::move(opening.worker));
   }
+  platform::RetireThreads(std::move(blocked));
+  opening_.clear();
+  openSession_.reset();
   for (auto& o : idle_) hid_close(o.dev);
   idle_.clear();
   for (auto& o : pending_) hid_close(o.dev);
   pending_.clear();
+  havePending_ = false;
+  {
+    std::lock_guard lock(receiversMutex_);
+    receivers_.clear();
+  }
   std::set<DeviceId> detached;
   for (auto& o : open_) { hid_close(o.dev); if (!o.disconnected) detached.insert(o.info.serial); }
   open_.clear();
