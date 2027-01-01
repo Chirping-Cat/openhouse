@@ -2589,12 +2589,12 @@ class Provider : public IServerTrackedDeviceProvider {
     if (autoOn) config["autoOn"] = true;
     const std::string text = config.dump();
     if (text == baseConfigSent_) return;
+    if (!baseStations_->SetConfig(config)) return;
     baseConfigSent_ = text;
     if (autoOn) {
       baseAutoOnSent_ = true;
       Log("base stations: turning the room's base stations on");
     }
-    baseStations_->SetConfig(config);
   }
 
   // Main thread: what clients asked for since the last pass. Each gets a reply.
@@ -2654,6 +2654,9 @@ class Provider : public IServerTrackedDeviceProvider {
       try {
         std::string error;
         reply["ok"] = RunCommand(j, &error);
+        const auto cmd = j.value("cmd", "");
+        if (reply["ok"] == true && (cmd == "basePower" || cmd == "baseChannel" || cmd == "baseScan"))
+          reply["queued"] = true;
         if (!error.empty()) reply["error"] = error;
       } catch (const std::exception& e) {
         reply["error"] = e.what();
@@ -2834,19 +2837,17 @@ class Provider : public IServerTrackedDeviceProvider {
       return true;
     }
     if (cmd == "basePower" || cmd == "baseChannel" || cmd == "baseScan") {
-      if (!baseStations_ || !baseStations_->Status().value("running", false)) { *error = "base station management isn't running"; return false; }
+      if (!baseStations_) { *error = "base station management isn't running"; return false; }
       if (cmd == "basePower") {
         const std::string state = text("state");
         if (state != "on" && state != "off" && state != "standby") { *error = "unknown power state " + state; return false; }
-        baseStations_->Send({{"cmd", "power"}, {"serial", serial}, {"state", state}});
+        return baseStations_->Send({{"cmd", "power"}, {"serial", serial}, {"state", state}}, error);
       } else if (cmd == "baseChannel") {
         const int channel = j.value("channel", 0);
         if (channel < 1 || channel > 16) { *error = "channel must be 1-16"; return false; }
-        baseStations_->Send({{"cmd", "channel"}, {"serial", serial}, {"channel", channel}});
-      } else {
-        baseStations_->Send({{"cmd", "scan"}});
+        return baseStations_->Send({{"cmd", "channel"}, {"serial", serial}, {"channel", channel}}, error);
       }
-      return true;
+      return baseStations_->Send({{"cmd", "scan"}}, error);
     }
     if (cmd == "updateRadio") {
       return session_->StartRadioUpdate(text("receiver")) || (*error = "no receiver " + text("receiver"), false);
