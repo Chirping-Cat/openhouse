@@ -138,6 +138,9 @@ class DoormanDongle {
   bool IsOpen() const { return dev_ != nullptr; }   // reader thread
   void Pump(double now);   // reader thread: read/dispatch; closes the dongle on a read or write error
   void Close();            // detaches every tracker
+  // Reader thread: stop routing now, poll retirement before a hold reply or reopening.
+  bool BeginHandover();
+  bool HandoverPending();
   std::vector<EndpointInfo> Endpoints() const;
   // A feature report (SET) for a device on this dongle, report id first. [0xff][cmd][len]...
   // reports are sized by their len byte, others by `size`. False: not ours.
@@ -300,7 +303,12 @@ class DoormanDongle {
     std::vector<uint8_t> reply;
   };
 
+  friend struct UsbTransportTestAccess;
   void Drop();
+  void DisconnectSlots();
+  void CloseHandles();
+  void FinishClose();
+  std::future<void> closing_;
   void Send(uint8_t cmd, const uint8_t* args, size_t n, double deadline = 0);
   void OnReport(double t, const uint8_t* r, int n, bool last);
   void OnFrame(int slot, double t, const uint8_t* f, int n, bool last);

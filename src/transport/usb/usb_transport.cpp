@@ -847,27 +847,45 @@ void UsbTransport::ScanDoorman() {
 void UsbTransport::PumpDoorman(double now) {
   std::optional<std::vector<DoormanDongleFound>> found;
   std::vector<std::shared_ptr<DoormanDongle>> dongles;
-  std::map<std::string, double> holds;
+  std::map<std::string, Hold> holds;
   {
     std::lock_guard lock(doormanMutex_);
     found.swap(doormanFound_);
     dongles = doorman_;
     holds.swap(doormanHoldReq_);
   }
-  for (const auto& [serial, seconds] : holds) {
-    if (seconds <= 0) { doormanHeld_.erase(serial); Log(LogLevel::Info, "Doorman Dongle %s: taken back\n", serial.c_str()); continue; }
-    doormanHeld_[serial] = now + std::min(seconds, 600.0);
-    for (const auto& dongle : dongles)   // also one still being opened: its open handles go too
-      if (dongle->Serial() == serial) dongle->Close();
-    Log(LogLevel::Info, "Doorman Dongle %s: let go of for another program (up to %.0f s)\n", serial.c_str(), std::min(seconds, 600.0));
+  const auto findDongle = [&](const std::string& serial) {
+    return std::find_if(dongles.begin(), dongles.end(), [&](const auto& d) { return d->Serial() == serial; });
+  };
+  for (auto& [serial, request] : holds) {
+    auto old = doormanHeld_.extract(serial);
+    if (old) old.mapped().Reply(false);
+    if (request.seconds <= 0) {
+      request.Reply(true);
+      continue;
+    }
+    request.seconds = now + std::min(request.seconds, 600.0);
+    if (auto it = findDongle(serial); it != dongles.end() && !(*it)->BeginHandover()) {
+      request.Reply(false);
+      continue;
+    }
+    doormanHeld_.emplace(serial, std::move(request));
   }
-  std::erase_if(doormanHeld_, [&](const auto& h) { return now >= h.second; });
+  for (auto it = doormanHeld_.begin(); it != doormanHeld_.end();) {
+    auto& [serial, hold] = *it;
+    if (now >= hold.seconds) {
+      hold.Reply(false);
+      it = doormanHeld_.erase(it);
+      continue;
+    }
+    auto d = findDongle(serial);
+    if (d == dongles.end() || !(*d)->HandoverPending()) hold.Reply(true);
+    ++it;
+  }
   const auto held = [&](const std::string& serial) { return doormanHeld_.count(serial) != 0; };
-  for (const auto& dongle : dongles)
-    if (held(dongle->Serial()) && dongle->IsOpen()) dongle->Close();
   if (found) {
     for (const auto& f : *found) {
-      auto it = std::find_if(dongles.begin(), dongles.end(), [&](const auto& d) { return d->Serial() == f.serial; });
+      auto it = findDongle(f.serial);
       if (it == dongles.end()) {
         auto dongle = std::make_shared<DoormanDongle>(
             f.serial, sink_, &decoder_, &capture_, &nextEp_, opts_.steamLighthouseConfigDir,
@@ -890,9 +908,13 @@ void UsbTransport::PumpDoorman(double now) {
     if (!held(dongle->Serial())) dongle->Pump(now);
 }
 
-void UsbTransport::HoldDoormanDongle(const std::string& serial, double seconds) {
-  std::lock_guard lock(doormanMutex_);
-  doormanHoldReq_[serial] = seconds;
+void UsbTransport::HoldDoormanDongle(const std::string& serial, double seconds, std::function<void(bool)> done) {
+  Hold request{seconds, std::move(done)};
+  {
+    std::lock_guard lock(doormanMutex_);
+    std::swap(doormanHoldReq_[serial], request);
+  }
+  request.Reply(false);   // a superseded request, outside the lock
 }
 
 void UsbTransport::SetDoormanChannelPolicy(const DoormanChannelPolicy& policy) {
@@ -1238,11 +1260,16 @@ void UsbTransport::Stop() {
   for (const auto& id : detached) sink_->OnDeviceDetached(id);
   {
     std::vector<std::shared_ptr<DoormanDongle>> dongles;
+    std::map<std::string, Hold> pending;
     {
       std::lock_guard lock(doormanMutex_);
+      pending.swap(doormanHoldReq_);
       dongles.swap(doorman_);
       doormanFound_.reset();
     }
+    for (auto& [_, h] : pending) h.Reply(false);
+    for (auto& [_, h] : doormanHeld_) h.Reply(false);
+    doormanHeld_.clear();
     doormanShared_.clear();   // the probe thread has ended
     for (const auto& dongle : dongles) dongle->Close();   // no lock held: detaching calls OnDeviceGone
   }

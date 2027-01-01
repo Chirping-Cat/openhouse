@@ -65,6 +65,11 @@ the log gets a `USB (60 s):` line (longest reader pause, decode lag, reports los
 memory); bug reports' info.txt gets a `host:` section (CPU, RAM, last and worst minute) and
 each Watchman receiver's USB controller/hub path. `lhtool stress` loads a machine for tests.
 
+For a Doorman firmware handover, the reader detaches the slots and stops routing to
+that dongle. An owned worker closes its handles and waits for any opener, writer and
+configuration reads. A hold reply waits for completion. An early release cancels the
+reply and the next scan can reopen the dongle only after cleanup finishes.
+
 One control thread handles feature reports for active HID endpoints in order. The queue
 holds up to 64 jobs. A newer pulse replaces a pending pulse for that device, and a pending
 power-off takes precedence. The reader skips a handle while a transfer owns it and keeps

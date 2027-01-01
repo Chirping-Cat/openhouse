@@ -240,7 +240,7 @@ class UsbTransport {
   // Lets go of a Doorman Dongle ("OHDG-...") for `seconds` (0: takes it back now), so another program
   // has it to itself: openhouse-updater writing its firmware. Its devices drop until it's taken back
   // (re-plugged dongles too). Any thread.
-  void HoldDoormanDongle(const std::string& serial, double seconds);
+  void HoldDoormanDongle(const std::string& serial, double seconds, std::function<void(bool)> done = {});
   // User channel policy for Doorman Dongles (blacklist / whitelist); applied on the next reader pass.
   void SetDoormanChannelPolicy(const DoormanChannelPolicy& policy);
   // The device a receiver was carrying has gone (wireless dropout, powered off). Until this
@@ -399,8 +399,13 @@ class UsbTransport {
   std::set<std::string> homesOld_;   // dongles warned about firmware too old for their share
   void ScanDoorman();            // probe thread
   void PumpDoorman(double now);
-  std::map<std::string, double> doormanHoldReq_;   // under doormanMutex_: serial -> seconds asked (HoldDoormanDongle)
-  std::map<std::string, double> doormanHeld_;      // reader thread: serial -> until (pump time)  // reader thread
+  struct Hold {
+    double seconds;
+    std::function<void(bool)> done;
+    void Reply(bool ok) { if (done) std::exchange(done, {})(ok); }
+  };
+  std::map<std::string, Hold> doormanHoldReq_;   // under doormanMutex_
+  std::map<std::string, Hold> doormanHeld_;      // reader thread: seconds is the expiry time
   std::vector<Endpoint> open_;
   static constexpr size_t kMaxCommands = 64;
   std::deque<ControlJob> controls_;
