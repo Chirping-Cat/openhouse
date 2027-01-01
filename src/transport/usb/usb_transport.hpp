@@ -17,6 +17,7 @@
 #include <optional>
 #include <string>
 #include <set>
+#include <stop_token>
 #include <thread>
 #include <unordered_map>
 #include <utility>
@@ -339,27 +340,34 @@ class UsbTransport {
   // after 3 s, then backing off to once a minute, so one lying in a drawer costs nothing.
   void WakeDarkDevice(const Endpoint& endpoint, double now);
   enum class OpenResult { Failed, Idle, Ready };
-  // Opens and sets up one enumerated HID interface (Start and hotplug).
-  OpenResult OpenEndpoint(const lh::usb::HidEntry& d, Open* out);
+  struct OpenSession;
+  struct OpenTask;
+  struct Opening {
+    std::shared_ptr<OpenTask> task;
+    std::thread worker;
+    bool late = false;
+    bool Done() const;
+  };
   // Opens interfaces not open yet. Each open has its own thread and Enumerate waits for them
   // up to kOpenDeadline: a device that doesn't answer (a wedged dongle blocks Windows HID calls
   // with no timeout) must never hold up SteamVR loading the driver, nor the other devices. One
-  // that finishes later is handed to the probe thread (TakeLateOpens).
+  // that finishes later is picked up on the next scan.
+  void BeginOpens();
   void Enumerate(bool startup);
-  void TakeLateOpens();  // probe thread
+  void Enumerate(bool startup, const std::vector<HidEntry>& list, int deadlineMs);
+  void TakeOpens(bool startup);
   static constexpr int kOpenDeadlineMs = 5000;
-  void CompleteSetup(Open& o, bool supportsVersioning);
   void RequestVersion(const Endpoint& endpoint);
   void Run();
   void ProbeMain();  // hotplug: new interfaces, and receivers with no device connected yet
-  static bool FetchRangeModes(hid_device_* dev, int8_t& gyro, int8_t& accel);
+  static bool FetchRangeModes(hid_device_* dev, int8_t& gyro, int8_t& accel, std::stop_token stop);
   struct DeviceInfo {
     uint32_t serial = 0;
     bool supportsVersioning = false;
   };
   // 0x3dd8a0: feature 0x83 TLV device info.
   // attempts: how long to wait for a receiver that has no device yet (each ~55 ms).
-  static bool QueryDeviceInfo(hid_device_* dev, DeviceInfo* info, int attempts = 20);
+  static bool QueryDeviceInfo(hid_device_* dev, DeviceInfo* info, int attempts = 20, std::stop_token stop = {});
   static bool RequestProtocolVersion(hid_device_* dev, int version);
 
 #if defined(__GNUC__) || defined(__clang__)
@@ -409,16 +417,13 @@ class UsbTransport {
   std::optional<std::string> captureRequest_;
   std::atomic<bool> haveCaptureRequest_{false};
   std::thread probe_;
-  // Paths of every interface open (or idle) now; the reader thread drops a path when
+  // Paths of every interface opening, open or idle. The reader thread drops a path when
   // its interface goes away, so a replugged receiver is opened again.
   std::set<std::string> paths_;
   std::set<std::string> failedPaths_;  // logged once (e.g. held open by SteamVR)
-  // Opens past their deadline, still waiting on the device: not opened again meanwhile.
-  std::set<std::string> busyPaths_;
-  // Opens that finished after their deadline (guarded by pendingMutex_), and the open threads
-  // still running (Stop waits for them a while).
-  std::vector<std::pair<Open, OpenResult>> lateOpens_;
-  std::atomic<int> openWorkers_{0};
+  // Only startup and then the probe own this list. Workers never refer back to the transport.
+  std::shared_ptr<OpenSession> openSession_;
+  std::vector<Opening> opening_;
   std::mutex pathsMutex_;
   std::atomic<uint16_t> nextEp_{0};
   std::thread thread_;
@@ -464,9 +469,6 @@ class UsbTransport {
   std::string BluetoothReceiver() const;
   std::optional<RadioMode> RunRadioCommand(const std::string& receiver, std::optional<RadioMode> set);
   void TakeRadioCommands(Open& o);  // runs the ones for `o`'s receiver, on its owner's thread
-  // Configs read from the devices this session (serial -> JSON): a reconnect reuses it.
-  std::mutex configMutex_;
-  std::map<std::string, std::string> sessionConfigs_;
   mutable std::mutex receiversMutex_;
   std::map<std::string, Receiver> receivers_;
   void SetReceiver(const Open& o, const std::string& connected);

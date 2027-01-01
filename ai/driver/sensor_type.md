@@ -59,7 +59,7 @@ controller LHR-13DA81D1 hwid `0x110e0009` → type 9, tracker LHR-0AC3E7C8 hwid
 
 ## Implementation
 
-`UsbTransport::CompleteSetup` reads report 0x05 (up to 100 attempts) and adds
+`UsbTransport::OpenTask::CompleteSetup` reads report 0x05 (up to 100 attempts) and adds
 `"sensor_type"` to the device JSON, so captures carry it. `TrackedObjectModel`
 then marks the type as known and `TrackingSource` skips the width inference.
 `InferSensorTypeFromSyncWidths` remains only as a fallback for devices whose
